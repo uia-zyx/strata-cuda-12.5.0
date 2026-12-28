@@ -29,6 +29,7 @@ jobs:
           nvcc --version | grep 'release 12.5,'
       - name: Build and link the common Qwen engine for A40
         run: |
+          export PATH="/tmp/strata-build/bin:$PATH"
           /tmp/strata-build/bin/cmake -S engine --preset cuda-compile -B build-cuda \
             -DCMAKE_CUDA_ARCHITECTURES=86-real \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
