@@ -221,7 +221,10 @@ ENV STRATA_COMPONENTS_DIR=/opt/strata/components STRATA_INSTALL_DIR=/data/instal
     NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     STRATA_CONTROL_DIR=/opt/strata/terminal STRATA_PACKAGED=1 STRATA_REAL_ENGINE=1 \
     STRATA_NO_BUNDLED_ENGINE=1 STRATA_BIND=0.0.0.0 STRATA_PORT=8791 \
-    STRATA_NO_ACQUIRE=1 STRATA_NO_AUTO_UPDATE=1
+    STRATA_NO_ACQUIRE=1 STRATA_NO_AUTO_UPDATE=1 STRATA_ENGINE_IMAGE_ONLY=1 STRATA_CONTROL_INSTALL=1 \
+    STRATA_SETTINGS_FILE=/data/config/app-settings.json XDG_DATA_HOME=/data STRATA_HOME=/data/host \
+    STRATA_DOCUMENTS_DIR=/data/home/Documents STRATA_WORKSPACE=/data/workspace \
+    CUDA_MODULE_LOADING=LAZY CUDA_CACHE_PATH=/data/cuda-cache CUDA_CACHE_MAXSIZE=2147483648
 VOLUME ["/data"]
 EXPOSE 8791
 LABEL org.opencontainers.image.title="Strata" com.strata.flavor="cuda" com.strata.build="from-source" org.opencontainers.image.version="${STRATA_VERSION}"

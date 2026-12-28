@@ -461,8 +461,19 @@ class Context:
         self.emit({"event": "phase", "phase": phase, "message": message, **extra})
 
 
+def image_owned_components() -> bool:
+    """A source-built Docker image owns its binaries; model acquisition stays independent."""
+    return os.environ.get("STRATA_ENGINE_IMAGE_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def require_mutable_components() -> None:
+    if image_owned_components():
+        raise UpdateError("Engine and Control are built into this Docker image. Rebuild the CUDA 12.5.0 image instead of installing or updating runtime binaries.", 5)
+
+
 def require_acquisition(what: str) -> None:
     """The update path acquires by definition; a process that has forbidden acquiring (a start, a serve) may not run it."""
+    require_mutable_components()
     acquisition.require(what, "`strata update` from a terminal")
 
 
@@ -1859,6 +1870,7 @@ def prune_old_engines(root: Path, *, active: ec.EngineComponent | None, section:
 
 def update_engine(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
     """Install the best engine package for this PC if it is newer than the installed one. See the module docstring."""
+    require_mutable_components()
     decision, pkg = _choose_engine(feed, ctx, state)
     status = decision["status"]
     result = {"component": "engine", "status": status, "installed_before": decision["installed"], "changed": False}
@@ -2056,6 +2068,7 @@ def install_engine_file(ctx: Context, archive: Path) -> dict:
     """Install an engine package the person downloaded themselves (the offline path of the first-run card). No feed and no network:
     the package must carry the feed key's signature on its manifest, every file must match the manifest, and the package must fit this
     PC. After that it goes through the same test start and switch as a downloaded one. The file the person chose is left where it is."""
+    require_mutable_components()
     archive = Path(archive)
     if not archive.is_file():
         raise UpdateError(f"{archive} is not a file", 5)
@@ -2430,6 +2443,7 @@ def _dedupe_control_python(target_dir: Path, previous_dir: Path) -> int:
 def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
     """Stage a newer Control bundle beside the running one, run it once (`--version`), and only then point the app and the
     terminal at it (``components/control/active.json``). The running Control is never modified."""
+    require_mutable_components()
     decision = decide_control(feed, ctx, state)
     result = {"component": "control", "status": decision["status"], "changed": False, "installed_before": decision["installed"]}
     from strata_control import run_shortcuts

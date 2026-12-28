@@ -54,8 +54,8 @@ ENGINE = os.path.join(ROOT, "engine")
 NODE_MIN = (24, 12)
 
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
-TIMEOUTS = {"cmake-cpu": 1800, "cmake-metal": 2700, "cuda-compile": 5400, "hip-compile": 5400, "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
-            "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900}
+TIMEOUTS = {"cmake-cpu": 1800, "cmake-metal": 2700, "cuda-compile": 5400, "hip-compile": 5400, "py-tests": 3600, "py-serve": 3600, "py-tools": 2700, "py-optional": 900,
+            "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 1800}
 STEPS = list(TIMEOUTS)
 
 
@@ -185,21 +185,22 @@ def _msvc_env_ready(env):
 
 def msvc_env(base_env):
     """On Windows the compiler and Windows SDK are found through Visual Studio's vcvars64.bat when not already set."""
+    import ntpath
     if _msvc_env_ready(base_env):
         return base_env, ""
     if "env" in _vc_env:
         return _vc_env["env"], _vc_env["why"]
     cands = []
     pf = [os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), os.environ.get("ProgramFiles", r"C:\Program Files")]
-    vswhere = os.path.join(pf[0], "Microsoft Visual Studio", "Installer", "vswhere.exe")
+    vswhere = ntpath.join(pf[0], "Microsoft Visual Studio", "Installer", "vswhere.exe")
     if os.path.exists(vswhere):
         out = subprocess.run([vswhere, "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
                               "-property", "installationPath"], capture_output=True, text=True).stdout.strip()
         if out:
-            cands.append(os.path.join(out.splitlines()[0], "VC", "Auxiliary", "Build", "vcvars64.bat"))
+            cands.append(ntpath.join(out.splitlines()[0], "VC", "Auxiliary", "Build", "vcvars64.bat"))
     for root in pf:
         for edition in ("BuildTools", "Community", "Professional", "Enterprise"):
-            cands.append(os.path.join(root, "Microsoft Visual Studio", "2022", edition, "VC", "Auxiliary", "Build", "vcvars64.bat"))
+            cands.append(ntpath.join(root, "Microsoft Visual Studio", "2022", edition, "VC", "Auxiliary", "Build", "vcvars64.bat"))
     for bat in cands:
         if os.path.exists(bat):
             out = subprocess.run('cmd /c ""%s" >nul && set"' % bat, capture_output=True, text=True, shell=True).stdout

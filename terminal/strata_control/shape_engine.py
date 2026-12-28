@@ -575,6 +575,7 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     never touched. `install_missing` False: nothing is done for a shape that has no engine installed yet (an explicit `strata update` only updates what is there).
     Returns the result row (``status``: installed, updated, current, none-installed, none-for-this-pc)."""
     from strata_control import feed as feedmod, longpath, updater
+    updater.require_mutable_components()
     comp = component_id(shape)
     name = shown(shape, title or title_from_feed(feed, shape))                   # what a person reads; `shape` and `comp` stay the keys
     have = newest_version(shape, ctx.components)
@@ -701,9 +702,15 @@ def refresh(shape: str, source: str, *, components: Path | None = None, hardware
     this shape for this PC and none installed; ok True otherwise (installed, updated, current, or nothing for this PC while one is installed).  Never raises for what goes wrong on a PC."""
     from strata_control import acquisition, feed as feedmod, signing, updater
     components = Path(components) if components else ec.components_dir()
+    name = shown(shape, title)
+    if updater.image_owned_components():
+        try:
+            return find(shape, components, full=False, title=title).exe
+        except ec.EngineMissing:
+            emit(f"{name}: no compatible engine in the CUDA 12.5.0 image; rebuild the image with this model family enabled.")
+            return None
     hw = hardware or updater.detect_hardware()
     have = newest_version(shape, components)
-    name = shown(shape, title)
 
     def on_event(event: dict) -> None:
         if event.get("event") == "progress" and progress is not None:

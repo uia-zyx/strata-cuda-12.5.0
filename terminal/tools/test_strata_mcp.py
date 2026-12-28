@@ -1018,9 +1018,9 @@ class MacCatalog(unittest.TestCase):
         s, hw = self.hw(32)
         with self.ling32_released(True), self.qwen4_released(False):
             fams = s.model_table(hw)
-        self.assertEqual([f["family"] for f in fams], ["qwen", "unsloth", "gyro", "hy4-flash", "nemochonk", "inkling-2-mini", "ling-3.2-air"],
+        self.assertEqual([f["family"] for f in fams], ["qwen", "unsloth", "gyro", "hy4-flash", "nemochonk", "inkling-2-mini", "ling-3.2-air", "glimmer", "deepseek41"],
                          "Unsloth's sets since round 0214 (the app repacks them), no Swift or NVFP4 on a Mac; Gyro after the regular sizes; Hy4-Flash, Inkling-2-Mini and (released in 0.2.25) Ling-3.2-Air when offered")
-        self.assertEqual([x["model"] for x in fams[-1]["sizes"]], ["SQ-96"])
+        self.assertEqual([x["model"] for x in next(f for f in fams if f["family"] == "ling-3.2-air")["sizes"]], ["SQ-96"])
         by = {x["model"]: x for x in fams[0]["sizes"]}
         self.assertEqual(list(by), ["Q2_0", "IQ3_XXS", "IQ3_S"])
         un = {x["model"]: x for x in fams[1]["sizes"]}
@@ -1053,12 +1053,12 @@ class MacCatalog(unittest.TestCase):
     def test_the_model_list_is_without_ling_while_it_is_unreleased(self):
         s, hw = self.hw(32)
         with self.ling32_released(False), self.qwen4_released(False):
-            self.assertEqual([f["family"] for f in s.model_table(hw)], ["qwen", "unsloth", "gyro", "hy4-flash", "nemochonk", "inkling-2-mini"])
+            self.assertEqual([f["family"] for f in s.model_table(hw)], ["qwen", "unsloth", "gyro", "hy4-flash", "nemochonk", "inkling-2-mini", "glimmer", "deepseek41"])
 
-    def test_the_model_list_ends_with_qwen4_when_it_is_released(self):          # 0.2.26: Qwen4-35B-A3B is released (data/qwen4-sources.json)
+    def test_the_model_list_includes_qwen4_when_it_is_released(self):          # 0.2.26: Qwen4-35B-A3B is released (data/qwen4-sources.json)
         s, hw = self.hw(32)
         with self.ling32_released(True), self.qwen4_released(True):
-            self.assertEqual([f["family"] for f in s.model_table(hw)], ["qwen", "unsloth", "gyro", "hy4-flash", "nemochonk", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"])
+            self.assertEqual([f["family"] for f in s.model_table(hw)], ["qwen", "unsloth", "gyro", "hy4-flash", "nemochonk", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b", "glimmer", "deepseek41"])
         with self.ling32_released(True), self.qwen4_released(False):
             self.assertNotIn("qwen4-35b-a3b", [f["family"] for f in s.model_table(hw)])
 
