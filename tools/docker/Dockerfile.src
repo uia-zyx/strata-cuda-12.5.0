@@ -1,7 +1,7 @@
-# Strata, built FROM SOURCE (NVIDIA CUDA 13). The engine is compiled here, packaged as an engine component package and then
+# Strata, built FROM SOURCE (NVIDIA CUDA 12.5.0). The engine is compiled here, packaged as an engine component package and then
 # installed into the same runtime image as the ready-made ones (tools/docker/Dockerfile): same Terminal, same entrypoint, same /data volume.
 #
-# Most people want the ready-made images instead (nothing compiled): docs/DOCKER.md.
+# This fork builds a pinned CUDA 12.5.0 image with desktop-equivalent web UI.
 #
 # Every source build needs STRATA_COMMIT: .git is not copied into the build, and the Terminal archive has to carry a COMMIT file.
 # This is not the ready-made image's Dockerfile, so it is named with -f; the build then reads its ignore list from
@@ -83,14 +83,15 @@ RUN set -e; \
     [ -f build-vision/bin/strata-vision ] && cp build-vision/bin/strata-vision /stage/ || true; \
     ver="${ENGINE_VERSION:-$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' engine/CMakeLists.txt | head -1)}"; \
     cudafull=$(nvcc --version | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1); cudamajor=${cudafull%%.*}; \
-    if [ "$cudamajor" = 13 ]; then mindriver=580.65; else mindriver=525.60.13; fi; \
+    if [ "$cudafull" != "12.5" ]; then echo "Expected CUDA 12.5.0 toolkit, got $cudafull"; exit 1; fi; \
+    mindriver=525.60.13; \
     vision_archs=""; [ -f /stage/strata-vision ] && vision_archs=", \"vision_archs\": \"$CUDA_ARCHITECTURES\""; \
     echo "{\"version\": \"$ver\", \"source\": \"docker build\", \"archs\": \"$CUDA_ARCHITECTURES\", \"cuda\": \"$cudafull\", \"portable\": true${vision_archs}}" > /stage/BUILD.json; \
     python3 tools/packaging/collect_libs.py --binary build/strata --search /usr/local/cuda/lib64 --out /stage --also 'libcublasLt.so*'; \
     archs=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do archs="$archs --arch sm_$a"; done; \
     last=$(echo "$CUDA_ARCHITECTURES" | tr ';,' '  ' | awk '{print $NF}'); \
     python3 tools/packaging/package_engine.py --src /stage --backend cuda --version "$ver" --out /engine $archs --arch "compute_$last" \
-        --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'libstrata_kq*' \
+        --min-driver nvidia=$mindriver --variant cuda125 --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'libstrata_kq*' \
         --include strata-vision --include 'licenses/*'; \
     if [ "$BUILD_HY4" = "1" ]; then \
       hy4_bin=""; \
@@ -101,7 +102,7 @@ RUN set -e; \
       cp /stage/BUILD.json /stage-hy4/BUILD.json; \
       python3 tools/packaging/collect_libs.py --binary "$hy4_bin" --search /usr/local/cuda/lib64 --out /stage-hy4 --also 'libcublasLt.so*'; \
       python3 tools/packaging/package_engine.py --src /stage-hy4 --backend cuda --shape hy4 --version "$ver" --out /shapes/hy4/engine $archs --arch "compute_$last" \
-          --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
+          --min-driver nvidia=$mindriver --variant cuda125 --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
     fi; \
     if [ "$BUILD_INKLING" = "1" ]; then \
       ink_bin=""; \
@@ -112,7 +113,7 @@ RUN set -e; \
       cp /stage/BUILD.json /stage-inkling/BUILD.json; \
       python3 tools/packaging/collect_libs.py --binary "$ink_bin" --search /usr/local/cuda/lib64 --out /stage-inkling --also 'libcublasLt.so*'; \
       python3 tools/packaging/package_engine.py --src /stage-inkling --backend cuda --shape inkling2 --version "$ver" --out /shapes/inkling2/engine $archs --arch "compute_$last" \
-          --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
+          --min-driver nvidia=$mindriver --variant cuda125 --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
     fi; \
     if [ "$BUILD_LING32" = "1" ]; then \
       ling_bin=""; \
@@ -125,7 +126,7 @@ RUN set -e; \
       python3 tools/packaging/collect_libs.py --binary "$ling_bin" --search /usr/local/cuda/lib64 --out /stage-ling32; \
       ling_archs=""; for a in $(echo "$lingarch" | tr ';,' '  '); do a=${a%-real}; a=${a%-virtual}; ling_archs="$ling_archs --arch sm_$a"; done; \
       python3 tools/packaging/package_engine.py --src /stage-ling32 --backend cuda --shape ling32 --entrypoint strata-ling32 --version "$ver" --out /shapes/ling32/engine $ling_archs \
-          --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include 'licenses/*'; \
+          --min-driver nvidia=$mindriver --variant cuda125 --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include 'licenses/*'; \
     fi; \
     if [ "$BUILD_NEMOCHONK" = "1" ]; then \
       nemo_bin=""; for p in build/strata-nemochonk build/nemochonk/strata-nemochonk build/src/nemochonk/strata-nemochonk; do if [ -f "$p" ]; then nemo_bin="$p"; break; fi; done; \
@@ -134,7 +135,7 @@ RUN set -e; \
       cp "$nemo_bin" /stage-nemochonk/strata-nemochonk; cp /stage/BUILD.json /stage-nemochonk/BUILD.json; \
       python3 tools/packaging/collect_libs.py --binary "$nemo_bin" --search /usr/local/cuda/lib64 --out /stage-nemochonk --also 'libcublasLt.so*'; \
       python3 tools/packaging/package_engine.py --src /stage-nemochonk --backend cuda --shape nemochonk --entrypoint strata-nemochonk --version "$ver" --out /shapes/nemochonk/engine $archs --arch "compute_$last" \
-        --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
+        --min-driver nvidia=$mindriver --variant cuda125 --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
     fi; \
     if [ "$BUILD_GLIMMER" = "1" ]; then \
       test -f build/strata-glimmer || { echo "strata-glimmer missing"; exit 1; }; \
@@ -142,7 +143,7 @@ RUN set -e; \
       cp build/strata-glimmer /stage-glimmer/; cp /stage/BUILD.json /stage-glimmer/BUILD.json; \
       python3 tools/packaging/collect_libs.py --binary build/strata-glimmer --search /usr/local/cuda/lib64 --out /stage-glimmer --also 'libcublasLt.so*'; \
       python3 tools/packaging/package_engine.py --src /stage-glimmer --backend cuda --shape glimmer --entrypoint strata-glimmer --version "$ver" --out /shapes/glimmer/engine $archs --arch "compute_$last" \
-        --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
+        --min-driver nvidia=$mindriver --variant cuda125 --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
     fi; \
     if [ "$BUILD_DSV41" = "1" ]; then \
       test -f build/strata-dsv41 || { echo "strata-dsv41 missing"; exit 1; }; \
@@ -150,7 +151,7 @@ RUN set -e; \
       cp build/strata-dsv41 /stage-dsv41/; cp /stage/BUILD.json /stage-dsv41/BUILD.json; \
       python3 tools/packaging/collect_libs.py --binary build/strata-dsv41 --search /usr/local/cuda/lib64 --out /stage-dsv41 --also 'libcublasLt.so*'; \
       python3 tools/packaging/package_engine.py --src /stage-dsv41 --backend cuda --shape dsv41 --entrypoint strata-dsv41 --version "$ver" --out /shapes/dsv41/engine $archs --arch "compute_$last" \
-        --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
+        --min-driver nvidia=$mindriver --variant cuda125 --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
     fi; \
     for d in /engine/*/ /shapes/*/engine/*/; do \
       [ -d "$d" ] || continue; \
