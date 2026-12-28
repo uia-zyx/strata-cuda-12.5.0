@@ -128,10 +128,11 @@ RUN set -e; \
           --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include 'licenses/*'; \
     fi; \
     if [ "$BUILD_NEMOCHONK" = "1" ]; then \
-      test -f build/strata-nemochonk || { echo "strata-nemochonk missing"; exit 1; }; \
+      nemo_bin=""; for p in build/strata-nemochonk build/nemochonk/strata-nemochonk build/src/nemochonk/strata-nemochonk; do if [ -f "$p" ]; then nemo_bin="$p"; break; fi; done; \
+      [ -n "$nemo_bin" ] || { echo "strata-nemochonk missing"; exit 1; }; \
       mkdir -p /stage-nemochonk /shapes/nemochonk/engine; \
-      cp build/strata-nemochonk /stage-nemochonk/; cp /stage/BUILD.json /stage-nemochonk/BUILD.json; \
-      python3 tools/packaging/collect_libs.py --binary build/strata-nemochonk --search /usr/local/cuda/lib64 --out /stage-nemochonk --also 'libcublasLt.so*'; \
+      cp "$nemo_bin" /stage-nemochonk/strata-nemochonk; cp /stage/BUILD.json /stage-nemochonk/BUILD.json; \
+      python3 tools/packaging/collect_libs.py --binary "$nemo_bin" --search /usr/local/cuda/lib64 --out /stage-nemochonk --also 'libcublasLt.so*'; \
       python3 tools/packaging/package_engine.py --src /stage-nemochonk --backend cuda --shape nemochonk --entrypoint strata-nemochonk --version "$ver" --out /shapes/nemochonk/engine $archs --arch "compute_$last" \
         --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
     fi; \
@@ -185,7 +186,7 @@ RUN test -f /opt/strata/terminal/third_party/strata-gguf-py/gguf/__init__.py
 FROM ${RUNTIME_BASE}
 ARG STRATA_VERSION=dev
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates libgomp1 libatomic1 libnuma1 zlib1g \
+RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates libstdc++6 libgomp1 libatomic1 libnuma1 zlib1g \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 COPY --from=terminal /opt/strata/terminal /opt/strata/terminal
 COPY --from=engine-build /engine/ /opt/strata/components/engine/
