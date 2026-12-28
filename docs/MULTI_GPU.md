@@ -29,11 +29,13 @@ to try this option; P2P is not guaranteed on PCIe.
 | Glimmer | Residual stream and tap staging; the explicit `GLIMMER_TAP_PINNED=1` still takes precedence. |
 | NemoChonk / NCX | Existing layer hand-off and peer expert copy paths. `NCX_PEER_STAGED` and forced staging still take precedence. |
 | Qwen3.6 / Ornith | Existing peer activation copy; the model's other CPU/expert operations are unchanged. |
-| DeepSeek V4.1 | Serial layer and multi-draft hand-offs (residuals and associated metadata). Threaded/tensor-parallel mapped-host paths and head fan-out remain as before. |
+| DeepSeek V4.1 | Serial layer and multi-draft hand-offs (residuals and associated metadata). Serial compressed KV/index replication; threaded two-stage decode and non-yieldable chunk hand-offs use cross-device event ordering. Tensor-parallel, yieldable/layer-major/YOCO prompts, threaded KV exchange and head fan-out remain mapped/staged. |
 | Hy4 | Expert VRAM pool copies now have the same pair test and an explicit pinned staging fallback. This does not turn the currently separate cache pool into an active layer-split path. |
-| Inkling | Standardized pair capability check for its dual-GPU expert backend; host-driven expert input/output is unchanged. |
+| Inkling | The CUDA runner's existing layer-stage and dual-expert direct transfer paths use the shared pair check. Forced pinned staging takes precedence. The alternative host-driven expert schedule is unchanged. |
 | FNX specialized HOSTRING build | Deliberately remains host-mapped; its GPU-store protocol is not an async copy hand-off. |
 | Ling32 and other single-device paths | No peer copy to optimize. Use independent replicas for requests when the model fits. |
+
+A CUDA test build includes `cuda_peer_handoff_gpu_test` (it checks both directions, repeated DMA and event reuse; skips if a verified two-device link is unavailable). Run it with `ctest -R cuda_peer_handoff_gpu_test --output-on-failure` in the CUDA build directory. The CPU-only `peer_handoff_epoch_test` checks the submission handshake, timeouts, failure propagation and sequence wraparound.
 
 This is an experimental cross-family option, not a measured acceleration. Do not expect every architecture to have
 the same compute graph. Compare the same quant, context and workload before keeping it enabled. 

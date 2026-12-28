@@ -7535,6 +7535,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CUDA_P2P",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/mgpu/cuda_p2p.hpp",
+     "line": 14,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MULTI_GPU.md:18"
+   ],
+   "first_commit": "4dec8b474c",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "4dec8b474c",
+   "last_date": "2026-12-28",
+   "status": "opt-in",
+   "owner": "mgpu",
+   "note": "CUDA only. =1 verifies topology and bidirectional transfers before selecting direct peer DMA; =0 selects staged transfers for covered engines; unset/auto retains the family's existing policy. Explicit forced staging takes precedence where supported. No measured acceleration is claimed.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CUDA_PEER_P2P",
    "backends": [
     "cuda-hip"

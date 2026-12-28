@@ -361,6 +361,9 @@ def scan_engine():
                 if name in ("STRATA_GREEN_PREFILL_SMS", "STRATA_GREEN_PREFILL_MIN_TOKENS"):
                     backend, kind, dstate = "cuda", "int", None
                     dflt = "0" if name == "STRATA_GREEN_PREFILL_SMS" else "512"
+                # Common peer policy is a CUDA-only three-state string, not a presence flag.
+                if name == "STRATA_CUDA_P2P":
+                    backend, kind, dstate, dflt = "cuda", "string", None, None
                 reads[name].append({
                     "file": rel, "line": i + 1,
                     "backend": backend,

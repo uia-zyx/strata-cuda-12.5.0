@@ -25,6 +25,7 @@
 #include "ink_head_screen.cuh"   // PERF-STEP: INT8-screened exact top-128 of the head (STRATA_INK_HEAD_SCREEN)
 
 #include "strata/artifact/strata_reader.hpp"
+#include "strata/mgpu/cuda_p2p.hpp"
 #include "strata/core/ink_cold_lane.hpp"
 #include "strata/core/ink_kv_grow.hpp"
 #include "strata/core/ink_kv_reserve.hpp"
@@ -1449,6 +1450,12 @@ struct InkCudaModel {
     // auto-select whichever is genuinely faster (honoring STRATA_CUDA_PEER_PINNED=1 / STRATA_CUDA_PEER_P2P=1).
     static bool probe_p2p(int g0, int g1) {
         if (const char* env = std::getenv("STRATA_CUDA_PEER_PINNED"); env && std::atoi(env) != 0) return false;
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        const auto shared_policy = strata::mgpu::cuda_peer::policy();
+        if (shared_policy != strata::mgpu::cuda_peer::Policy::legacy)
+            return shared_policy == strata::mgpu::cuda_peer::Policy::verified &&
+                   strata::mgpu::cuda_peer::enable_verified_pair(g0, g1, "InkCUDA");
+#endif
         const bool force_p2p = []() {
             const char* env = std::getenv("STRATA_CUDA_PEER_P2P");
             return env && std::atoi(env) != 0;

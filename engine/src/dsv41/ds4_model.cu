@@ -17,6 +17,7 @@
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_model.hpp"
 #include "strata/mgpu/cuda_p2p.hpp"
+#include "strata/mgpu/peer_handoff_epoch.hpp"
 #include "ds4_pick_rule.hpp"
 #include "ds4_experts_rule.hpp"
 #include "ds4_engram_io.hpp"
@@ -740,6 +741,7 @@ struct Dev {
     // driver's staging, ~1.7 ms a copy): h | pre | topk | cand
     uint8_t* bounce = nullptr;
     cudaEvent_t ev_out = nullptr;
+    cudaEvent_t peer_ready = nullptr, peer_consumed = nullptr; // verified threaded hand-off only
     float* tap = nullptr;   // a window's stream means before a DSpark target layer
     // threads / tensor parallelism: its group and its index in it, the group's all-reduces it took part in, xfer_put's
     // block counter, the hand-off to the next group (host-mapped: h | pre | topk | cand, then its flag), the window
@@ -1270,7 +1272,9 @@ struct Model::Impl {
     Pack pk;
     Geo g;
     std::vector<Dev> devs;
-    std::vector<std::vector<bool>> direct_peer;  // verified CUDA pairs, serial hand-offs only
+    std::vector<std::vector<bool>> direct_peer;  // verified CUDA pairs
+    bool thread_peer = false;
+    strata::mgpu::PeerHandoffEpoch peer_epoch;
     struct PeerDev {
         Dev d;
         float* h_ed = nullptr;   // pinned [kWin * kPicks * dim]
@@ -2146,6 +2150,7 @@ struct Model::Impl {
         if (warm_bg.joinable()) warm_bg.join();   // (the warm-up uses the BLAS handles destroyed below)
         warm_end();
         eg_io.stop();   // (its threads write into h_eg)
+        peer_epoch.fail();
         for (auto& w : workers) w->stop();
         for (size_t i = 0; i < chunks.size(); ++i)
             if (chunks[i] && chunks[i]->blas) {
@@ -2209,6 +2214,8 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             for (void* p : d.allocs) cudaFree(p);
             if (d.st) cudaStreamDestroy(d.st);
+            if (d.peer_ready) cudaEventDestroy(d.peer_ready);
+            if (d.peer_consumed) cudaEventDestroy(d.peer_consumed);
             if (d.ev) cudaEventDestroy(d.ev);
         }
         for (void* p : host_allocs) cudaFreeHost(p);
@@ -2996,7 +3003,7 @@ struct Model::Impl {
             for (size_t a = 0; a < ids.size(); ++a)
                 for (size_t b = a + 1; b < ids.size(); ++b)
                     direct_peer[a][b] = direct_peer[b][a] =
-                        strata::mgpu::cuda_peer::enable_verified_pair(ids[a], ids[b], "ds4 serial split");
+                        strata::mgpu::cuda_peer::enable_verified_pair(ids[a], ids[b], "ds4 split");
         }
 #endif
         devs.resize(ids.size());
@@ -3108,6 +3115,31 @@ struct Model::Impl {
                 devs[(size_t) groups[gi].mem[m]].grp = (int) gi;
                 devs[(size_t) groups[gi].mem[m]].mi = (int) m;
             }
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        // Only a two-stage, non-TP schedule uses the single-producer handshake.
+        // Leave the mapped flags and their memory allocations intact for fallback.
+        thread_peer = devs.size() == 2 && groups.size() == 2 && groups[0].mem.size() == 1 &&
+                      groups[1].mem.size() == 1 && direct_peer[0][1] && (par || prompt_par);
+        if (thread_peer) {
+            for (Dev& d : devs) {
+                if (cudaSetDevice(d.id) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&d.peer_ready, cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&d.peer_consumed, cudaEventDisableTiming) != cudaSuccess) {
+                    thread_peer = false;
+                    (void)cudaGetLastError();
+                    break;
+                }
+            }
+            if (!thread_peer) {
+                for (Dev& d : devs) {
+                    if (cudaSetDevice(d.id) != cudaSuccess) continue;
+                    if (d.peer_ready) { cudaEventDestroy(d.peer_ready); d.peer_ready = nullptr; }
+                    if (d.peer_consumed) { cudaEventDestroy(d.peer_consumed); d.peer_consumed = nullptr; }
+                }
+                std::fprintf(stderr, "ds4: threaded P2P events unavailable; keeping mapped hand-offs\n");
+            }
+        }
+#endif
         // whether the CPU lane's experts are read in place (--mmap-experts; auto: the pack's expert bytes beyond what the
         // GPUs can take - their free memory less the other weights and the prompt path's buffers - do not fit the RAM
         // this process can get beside kRamMargin), decided here because it sets the prompt chunk's default: in place
@@ -12704,6 +12736,7 @@ struct Model::Impl {
         // the layers before `yoco`, that layer as layer_chunk's kv_only and none after it; chunk cut_k's rows before
         // cut_r the same, its rows from cut_r on and the chunks after it through every layer (yoco -1: no skip)
         int yoco = -1, cut_k = 0, cut_r = 0;
+        bool direct_handoff = false;
         bool runs(int k, int il) const { return yoco < 0 || k >= cut_k || il <= yoco; }
         bool kv_only(int k, int il) const { return yoco >= 0 && k < cut_k && il == yoco; }
         int r0(int k, int il) const { return yoco >= 0 && k == cut_k && il >= yoco ? cut_r : 0; }   // the first row
@@ -13001,10 +13034,18 @@ struct Model::Impl {
                         }
                         init_pre(c.pre, T, s);
                     } else {
-                        Chunk& a = *chunks[(size_t) L[(size_t) il - 1].dev];
-                        host_wait_at_least(a.hand_flag[slot], wp.win);
-                        xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
-                        set_flag(a.hand_ack + ((size_t) slot * 8 + mi) * 32, wp.win, s);
+                        const size_t from = (size_t) L[(size_t) il - 1].dev;
+                        Chunk& a = *chunks[from];
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+                        if (run.direct_handoff) {
+                            if (!peer_get(devs[from], d, device_xfer(a, c, T), wp.win, err)) return false;
+                        } else
+#endif
+                        {
+                            host_wait_at_least(a.hand_flag[slot], wp.win);
+                            xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
+                            set_flag(a.hand_ack + ((size_t) slot * 8 + mi) * 32, wp.win, s);
+                        }
                     }
                 }
                 for (int sidx : {L0.src, L0.ix_src ? L0.ik_src : -1}) {
@@ -13046,13 +13087,20 @@ struct Model::Impl {
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
                 if (last && mi == 0 && il + 1 < g.nl) {   // the hand-off, once the next group took the chunk before last
-                    const int nnext = L[(size_t) il + 1].nm;
-                    if (k >= 2) {
-                        for (int m = 0; m < nnext; ++m)
-                            host_wait_at_least(c.hand_ack + ((size_t) slot * 8 + m) * 32, wp.win - 2);
-                        wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+                    if (run.direct_handoff) {
+                        if (!peer_put(d, devs[(size_t) L[(size_t) il + 1].dev], wp.win, err)) return false;
+                    } else
+#endif
+                    {
+                        const int nnext = L[(size_t) il + 1].nm;
+                        if (k >= 2) {
+                            for (int m = 0; m < nnext; ++m)
+                                host_wait_at_least(c.hand_ack + ((size_t) slot * 8 + m) * 32, wp.win - 2);
+                            wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
+                        }
+                        xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
                     }
-                    xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
                 }
             }
             if (di == head_dev && (size_t) k < chunk_done.size()) {
@@ -13857,10 +13905,17 @@ struct Model::Impl {
         }
         bool halting = false, stopping = false;
         run_yields = yield_to != nullptr && !lm && !logits_all;
+        // Layer-major and YOCO have different hand-off schedules. Keep those
+        // and yieldable chunk runs on the established mapped-host protocol.
+        run.direct_handoff = can_thread_peer() && !lm && run.yoco < 0 && !run_yields;
+        if (run.direct_handoff) peer_epoch.reset();
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
                 std::string e;
-                if (!run_dev_chunks((int) di, run, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
+                if (!run_dev_chunks((int) di, run, e)) {
+                    if (run.direct_handoff && e != kHalted) peer_epoch.fail();
+                    errs[di] = e.empty() ? "a device's thread failed" : e;
+                }
             });
         size_t reported = 0;
         for (;;) {
@@ -14390,15 +14445,73 @@ struct Model::Impl {
         return head_rows_dev(head_dev, T, err) && (!graphs || win_graphs.submit(T, seg, err));
     }
 
-    // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
-    // devices waiting on each other through host-mapped flags (the window's seq)
+    // Require exactly one actual layer boundary (the memory planner may
+    // choose a different layout). TP, single-device and other schedules use
+    // their established synchronization.
+    bool can_thread_peer() const {
+        if (!thread_peer || g.nl < 2 || L.size() < (size_t)g.nl) return false;
+        int transitions = 0;
+        for (size_t i = 1; i < (size_t)g.nl; ++i)
+            if (L[i].dev != L[i-1].dev) ++transitions;
+        return transitions == 1;
+    }
+
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+    template<class Buffer>
+    Xfer device_xfer(const Buffer& a, Buffer& b, int T) const {
+        Xfer x;
+        x.n = 4;
+        x.src[0] = a.h; x.dst[0] = b.h; x.bytes[0] = (size_t) T * g.hc * g.dim * 4;
+        x.src[1] = a.pre; x.dst[1] = b.pre; x.bytes[1] = (size_t) T * 8 * 4;
+        x.src[2] = a.topk; x.dst[2] = b.topk; x.bytes[2] = (size_t) T * topk_stride() * 4;
+        x.src[3] = a.cand; x.dst[3] = b.cand; x.bytes[3] = (size_t) T * cand_stride() * 4;
+        return x;
+    }
+    // Record before publishing so the other host cannot wait on a stale or
+    // never-recorded event. Producer may reuse its scratch only after DMA;
+    // consumer's own stream orders the copies with both old and new readers.
+    bool peer_put(Dev& a, const Dev& b, unsigned seq, std::string& err) {
+        CK(cudaSetDevice(a.id));
+        CK(cudaEventRecord(a.peer_ready, a.st));
+        if (!peer_epoch.ready(seq) || !peer_epoch.wait_consumed(seq)) {
+            err = "ds4: direct peer hand-off receiver did not submit";
+            return false;
+        }
+        CK(cudaStreamWaitEvent(a.st, b.peer_consumed, 0));
+        return true;
+    }
+    bool peer_get(const Dev& a, Dev& b, const Xfer& x, unsigned seq, std::string& err) {
+        if (!peer_epoch.wait_ready(seq)) {
+            err = "ds4: direct peer hand-off producer did not submit";
+            return false;
+        }
+        CK(cudaSetDevice(b.id));
+        CK(cudaStreamWaitEvent(b.st, a.peer_ready, 0));
+        for (int i = 0; i < x.n; ++i)
+            if (x.bytes[i]) CK(cudaMemcpyPeerAsync(x.dst[i], b.id, x.src[i], a.id, x.bytes[i], b.st));
+        CK(cudaEventRecord(b.peer_consumed, b.st));
+        if (!peer_epoch.consumed(seq)) {
+            err = "ds4: direct peer hand-off aborted";
+            return false;
+        }
+        return true;
+    }
+#endif
+
+    // threads: each device enqueues its layers on its own stream. The
+    // verified two-stage path uses cross-device events; TP keeps mapped flags.
     bool forward_par(int64_t p0, int T, std::string& err) {
         wplan.win = ++win_seq;
+        const bool direct_handoff = can_thread_peer();
+        if (direct_handoff) peer_epoch.reset();
         std::vector<std::string> errs(devs.size());
         for (size_t di = 0; di < devs.size(); ++di)
-            workers[di]->submit([this, di, p0, T, &errs] {
+            workers[di]->submit([this, di, p0, T, direct_handoff, &errs] {
                 std::string e;
-                if (!run_dev((int) di, p0, T, wplan, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
+                if (!run_dev((int) di, p0, T, wplan, direct_handoff, e)) {
+                    if (direct_handoff) peer_epoch.fail();
+                    errs[di] = e.empty() ? "a device's thread failed" : e;
+                }
             });
         for (auto& w : workers) w->wait();
         for (const std::string& e : errs)
@@ -14426,7 +14539,10 @@ struct Model::Impl {
         return x;
     }
 
-    bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+    bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, bool direct_handoff, std::string& err) {
+#if !STRATA_MGPU_CUDA_P2P_RUNTIME
+        (void)direct_handoff;
+#endif
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
@@ -14454,6 +14570,11 @@ struct Model::Impl {
                     init_pre(d.pre, T, s);
                 } else {
                     const Dev& a = devs[(size_t) L[(size_t) il - 1].dev];
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+                    if (direct_handoff) {
+                        if (!peer_get(a, d, device_xfer(a, d, T), wp.win, err)) return false;
+                    } else
+#endif
                     xfer_get(hand_xfer(a.hand, d, T, false), a.hand_flag, wp.win, s);
                 }
             }
@@ -14487,28 +14608,58 @@ struct Model::Impl {
             if (!layer(L0, mi, p0, T, wp, err)) return false;
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
-            if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
+            if (last && mi == 0 && il + 1 < g.nl) {
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+                if (direct_handoff) {
+                    if (!peer_put(d, devs[(size_t) L[(size_t) il + 1].dev], wp.win, err)) return false;
+                } else
+#endif
+                xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
+            }
         }
         if (d.grp == devs[(size_t) head_dev].grp) return head_rows_dev(di, T, err);
         return true;
     }
 
     // a source's new cache rows (src on device `from`, bytes of them) to the same place of its other devices' copies,
-    // through pinned memory: the copy out on the source's stream, each copy in on its device's stream after it
+    // via verified peer DMA or pinned memory for unverified destinations.
     bool replicate(std::vector<uint8_t*>& copies, uint8_t* stage, cudaEvent_t ev, const uint8_t* src, size_t at,
                    size_t bytes, int from, std::string& err) {
-        bool any = false;
-        for (size_t od = 0; od < devs.size(); ++od) any = any || (copies[od] != nullptr && (int) od != from);
+        auto peer = [&](size_t od) {
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+            return (bool)direct_peer[(size_t)from][od];
+#else
+            (void)od;
+            return false;
+#endif
+        };
+        bool any = false, staged = false;
+        for (size_t od = 0; od < devs.size(); ++od) {
+            if (copies[od] == nullptr || (int)od == from) continue;
+            any = true;
+            staged = staged || !peer(od);
+        }
         if (!any) return true;
         Dev& d = devs[(size_t) from];
-        CK(cudaMemcpyAsync(stage, src, bytes, cudaMemcpyDeviceToHost, d.st));
+        if (staged) CK(cudaMemcpyAsync(stage, src, bytes, cudaMemcpyDeviceToHost, d.st));
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        for (size_t od = 0; od < devs.size(); ++od) {
+            if (copies[od] == nullptr || (int)od == from || !peer(od)) continue;
+            Dev& o2 = devs[od];
+            CK(cudaSetDevice(o2.id));
+            CK(cudaEventRecord(o2.ev_out, o2.st));
+            CK(cudaSetDevice(d.id));
+            CK(cudaStreamWaitEvent(d.st, o2.ev_out, 0));
+            CK(cudaMemcpyPeerAsync(copies[od] + at, o2.id, src, d.id, bytes, d.st));
+        }
+#endif
         CK(cudaEventRecord(ev, d.st));
         for (size_t od = 0; od < devs.size(); ++od) {
             if (copies[od] == nullptr || (int) od == from) continue;
             Dev& o2 = devs[od];
             cudaSetDevice(o2.id);
             CK(cudaStreamWaitEvent(o2.st, ev, 0));
-            CK(cudaMemcpyAsync(copies[od] + at, stage, bytes, cudaMemcpyHostToDevice, o2.st));
+            if (!peer(od)) CK(cudaMemcpyAsync(copies[od] + at, stage, bytes, cudaMemcpyHostToDevice, o2.st));
         }
         cudaSetDevice(d.id);
         return true;
