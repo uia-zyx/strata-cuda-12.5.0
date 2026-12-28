@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -24,6 +25,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -123,6 +125,49 @@ inline int read_cgroup_cpu_quota() {
     return 0;
 }
 
+// The cpu number is a logical OS id, not a physical-core ordinal. Docker CPU
+// sets may be sparse, and two consecutive ids can be SMT siblings.
+struct CpuTopology {
+    int cpu;
+    int package;
+    int core;
+};
+
+inline std::vector<int> physical_cpu_representatives(const std::vector<CpuTopology>& topology) {
+    std::vector<int> ids;
+    std::vector<std::pair<int, int>> known;
+    for (const auto& t : topology) {
+        if (t.cpu < 0) continue;
+        if (t.package >= 0 && t.core >= 0) {
+            const auto key = std::make_pair(t.package, t.core);
+            if (std::find(known.begin(), known.end(), key) != known.end()) continue;
+            known.push_back(key);
+        }
+        // Unknown/virtualized topology must not collapse every CPU onto one core.
+        ids.push_back(t.cpu);
+    }
+    return ids;
+}
+
+#if defined(__linux__)
+inline std::vector<int> linux_physical_cpu_ids() {
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return {};
+    std::vector<CpuTopology> topology;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed)) continue;
+        const std::string prefix = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/";
+        std::ifstream fpkg(prefix + "physical_package_id");
+        std::ifstream fcore(prefix + "core_id");
+        int package = -1, core = -1;
+        if (!(fpkg >> package) || !(fcore >> core)) package = core = -1;
+        topology.push_back({cpu, package, core});
+    }
+    return physical_cpu_representatives(topology);
+}
+#endif
+
 inline int detect_physical_cores() {
 #if defined(_WIN32)
     DWORD len = 0;
@@ -145,25 +190,8 @@ inline int detect_physical_cores() {
         }
     }
 #elif defined(__linux__)
-    // Count unique (physical_package_id, core_id) pairs under /sys/devices/system/cpu/cpu*/topology.
-    std::vector<std::pair<int, int>> cores;
-    for (int cpu = 0; cpu < 1024; ++cpu) {
-        std::string pkg_path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
-                               "/topology/physical_package_id";
-        std::string core_path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
-                                "/topology/core_id";
-        std::ifstream fpkg(pkg_path);
-        std::ifstream fcore(core_path);
-        if (!fpkg || !fcore) continue;
-        int pkg = 0, cid = 0;
-        if ((fpkg >> pkg) && (fcore >> cid)) {
-            auto key = std::make_pair(pkg, cid);
-            if (std::find(cores.begin(), cores.end(), key) == cores.end()) {
-                cores.push_back(key);
-            }
-        }
-    }
-    if (!cores.empty()) return static_cast<int>(cores.size());
+    const auto cpus = linux_physical_cpu_ids();
+    if (!cpus.empty()) return static_cast<int>(cpus.size());
 #endif
     unsigned hw = std::thread::hardware_concurrency();
     return hw > 0 ? static_cast<int>(hw) : 1;
@@ -297,6 +325,10 @@ public:
         : n_workers_(n_workers > 0 ? n_workers : recommended_host_worker_count()),
           pin_threads_(pin_threads),
           spin_iters_(spin_iters) {
+#if defined(__linux__)
+        // Snapshot the caller's permitted physical CPUs once, before spawning.
+        if (pin_threads_) pin_cpu_ids_ = host_pool_detail::linux_physical_cpu_ids();
+#endif
         if (n_workers_ <= 1) {
             n_workers_ = 1;
             return;
@@ -422,8 +454,15 @@ public:
 private:
     void worker_loop(int worker_id) {
         if (pin_threads_) {
-            // Offset by 1 so core 0 remains available for GPU submission thread.
+            // Worker 0 is the calling thread. Leave its affinity untouched;
+            // background workers get separate physical cores in the allowed set.
+#if defined(__linux__)
+            if (static_cast<size_t>(worker_id) < pin_cpu_ids_.size()) {
+                host_pool_detail::pin_current_thread(pin_cpu_ids_[static_cast<size_t>(worker_id)]);
+            }
+#else
             host_pool_detail::pin_current_thread(worker_id);
+#endif
         }
         uint64_t seen_seq = 0;
         while (true) {
@@ -475,6 +514,9 @@ private:
     std::mutex wait_mu_;
     std::condition_variable wait_cv_;
     std::vector<std::thread> workers_;
+#if defined(__linux__)
+    std::vector<int> pin_cpu_ids_;
+#endif
 };
 
 } // namespace strata::glimmer

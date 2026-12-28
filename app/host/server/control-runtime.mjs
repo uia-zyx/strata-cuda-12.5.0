@@ -19,6 +19,8 @@ import { homedir } from 'node:os';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PASSIVE_ENGINE_STATUS_MS = 45_000;
+const PASSIVE_DOWNLOAD_IDLE_MS = 10_000;
+const PASSIVE_DOWNLOAD_ACTIVE_MS = 1_000;
 
 export function bundledPython(dir, platform = process.platform) {
   return platform === 'win32' ? join(dir, 'python', 'python.exe') : join(dir, 'python', 'bin', 'python3');
@@ -233,6 +235,12 @@ export function createControl({ control = findControl(), env = process.env, run 
     passiveEngineSnapshot = null;
     passiveEnginePromise = null;
   };
+  let passiveDownloadsSnapshot = null;
+  let passiveDownloadsPromise = null;
+  const invalidateDownloadList = () => {
+    passiveDownloadsSnapshot = null;
+    passiveDownloadsPromise = null;
+  };
   /* The Control programs this host started and that still run: a quit ends them (killChildren). A download or a pack that a closed app leaves running keeps writing to the disk. */
   const children = new Set();
   const track = child => { children.add(child); child.once?.('close', () => children.delete(child)); child.once?.('error', () => children.delete(child)); };
@@ -290,6 +298,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       this.control = next;
       this.version = next.bundle?.version ?? null;
       invalidateEngineStatus();
+      invalidateDownloadList();
       return true;
     },
     /**
@@ -362,7 +371,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       throw failure(result, 'The engine could not be deleted.');
     },
-    /** A passive Windows poll reuses the usable report. Each CLI process has a separate adapter cache. */
+    /** A passive poll reuses the usable report on every platform, including Linux containers. Each CLI process has a separate adapter cache. */
     async engine({ backend = null, passive = false } = {}) {
       const read = async () => {
         const result = await call(['components', 'engine', '--output', 'json', ...(backend ? ['--backend', backend] : [])], { timeoutMs: 30_000 });
@@ -379,7 +388,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       passiveEngineSnapshot = null;
       if (passiveEnginePromise) return passiveEnginePromise;
       const pending = read().then(value => {
-        if (passiveEnginePromise === pending && value.usable) passiveEngineSnapshot = { value, at: now() };
+        if (passiveEnginePromise === pending && (value.usable || value.shapes?.some(s => s.usable === true))) passiveEngineSnapshot = { value, at: now() };
         return value;
       }).finally(() => {
         if (passiveEnginePromise === pending) passiveEnginePromise = null;
@@ -415,27 +424,49 @@ export function createControl({ control = findControl(), env = process.env, run 
       throw failure(run, 'The files could not be checked.');
     },
     /** The background downloads (`strata downloads list`): { items: [{id, title, state, percent, done_bytes, total_bytes, speed_bps, eta_s, phase, files: [...]}], active, worker }. */
-    async downloadsList() {
-      const result = await call(['downloads', 'list', '--output', 'json'], { timeoutMs: 30_000 });
-      if (result.json?.ok) return result.json;
-      throw failure(result, 'The downloads could not be read.');
+    async downloadsList({ passive = false } = {}) {
+      const read = async () => {
+        const result = await call(['downloads', 'list', '--output', 'json'], { timeoutMs: 30_000 });
+        if (result.json?.ok) return result.json;
+        throw failure(result, 'The downloads could not be read.');
+      };
+      if (!passive) {
+        invalidateDownloadList();
+        return read();
+      }
+      const hit = passiveDownloadsSnapshot;
+      if (hit && now() - hit.at < (Number(hit.value.active) > 0 ? PASSIVE_DOWNLOAD_ACTIVE_MS : PASSIVE_DOWNLOAD_IDLE_MS)) {
+        return hit.value;
+      }
+      if (passiveDownloadsPromise) return passiveDownloadsPromise;
+      const pending = read().then(value => {
+        if (passiveDownloadsPromise === pending) passiveDownloadsSnapshot = { value, at: now() };
+        return value;
+      }).finally(() => {
+        if (passiveDownloadsPromise === pending) passiveDownloadsPromise = null;
+      });
+      passiveDownloadsPromise = pending;
+      return pending;
     },
     /** Queue the files a scan says are missing (`strata downloads add PATH`): the worker is tied to this host (`--owner-pid`), so they stop when the app is closed and resume next time. */
     async downloadsAdd(path, { dest = null, optional = false, build = 0, ownerPid = process.pid } = {}) {
       const args = ['downloads', 'add', path, ...(dest ? ['--dest', dest] : []), ...(optional ? ['--optional'] : []), ...(build ? ['--build', String(build)] : []), ...(ownerPid ? ['--owner-pid', String(ownerPid)] : []), '--output', 'json'];
-      const result = await call(args, { timeoutMs: 120_000, acquire: true });
+      invalidateDownloadList();
+      const result = await call(args, { timeoutMs: 120_000, acquire: true }).finally(invalidateDownloadList);
       if (result.json?.ok) return result.json.item;
       throw failure(result, 'The download could not be started.');
     },
     async downloadsAction(action, id, { discard = false, ownerPid = process.pid } = {}) {
       if (!['pause', 'resume', 'cancel'].includes(action) || !/^[\w.-]+$/.test(String(id))) throw new Error('This download action is not known.');
       const args = ['downloads', action, id, ...(action === 'cancel' && discard ? ['--discard'] : []), ...(action === 'resume' && ownerPid ? ['--owner-pid', String(ownerPid)] : []), '--output', 'json'];
-      const result = await call(args, { timeoutMs: 60_000, acquire: action === 'resume' });
+      invalidateDownloadList();
+      const result = await call(args, { timeoutMs: 60_000, acquire: action === 'resume' }).finally(invalidateDownloadList);
       if (result.json?.ok) return result.json.item;
       throw failure(result, 'The download could not be changed.');
     },
     async downloadsClear() {
-      const result = await call(['downloads', 'clear', '--output', 'json'], { timeoutMs: 30_000 });
+      invalidateDownloadList();
+      const result = await call(['downloads', 'clear', '--output', 'json'], { timeoutMs: 30_000 }).finally(invalidateDownloadList);
       if (result.json?.ok) return result.json;
       throw failure(result, 'The list could not be cleared.');
     },

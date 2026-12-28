@@ -1550,10 +1550,12 @@ struct GlimmerEngine::Impl {
     // Dual-GPU synchronization & staging
     PinnedBuf<float> h_stage_res;
     bool p2p_ok = false;
+    bool peer_residual = false;  // explicit opt-in until dual-card ABBA measurements
     CudaEventGuard ev_tap[2];
     CudaEventGuard ev_tap_done;
     CudaEventGuard ev_draft_out;
     CudaEventGuard ev_stage_h2d[2];
+    CudaEventGuard ev_peer_res_done;  // GPU1 has finished reading GPU0's residual
     int stage_h2d_dev = -1;
     bool stage_h2d_pending = false;
 
@@ -2266,6 +2268,13 @@ struct GlimmerEngine::Impl {
                 ev_stage_h2d[0].create(0, cudaEventDisableTiming);
             }
             ev_stage_h2d[1].create(1, cudaEventDisableTiming);
+            // Keep the measured/default residual path unchanged. The existing explicit
+            // non-staged tap override also opts into peer residuals when P2P is supported.
+            peer_residual = p2p_ok && flags.tap_pinned_override == 0;
+            if (peer_residual) ev_peer_res_done.create(1, cudaEventDisableTiming);
+            std::fprintf(stderr, "[glimmer] dual-GPU layer transfer: %s (P2P capability=%d)\n",
+                         peer_residual ? "direct CUDA peer copy" : "pinned host staging",
+                         p2p_ok ? 1 : 0);
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             h_stage_res.alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
         }
@@ -3031,6 +3040,9 @@ struct GlimmerEngine::Impl {
         ev_draft_out.reset();
         ev_stage_h2d[0].reset();
         ev_stage_h2d[1].reset();
+        ev_peer_res_done.reset();
+        peer_residual = false;
+        p2p_ok = false;
         stage_h2d_dev = -1;
         stage_h2d_pending = false;
         if (emb_table_registered && !model.tok_embd.data.empty()) {
@@ -5685,26 +5697,48 @@ struct GlimmerEngine::Impl {
             if (model.num_gpus == 2 && l == model.split_layer) {
                 const size_t bytes = static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float);
                 GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                if (stage_h2d_pending) {
-                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[0].stream, ev_stage_h2d[stage_h2d_dev].get(), 0));
-                    stage_h2d_pending = false;
-                }
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_stage_res.get(), ws[0].res, bytes,
-                                                   cudaMemcpyDeviceToHost, ws[0].stream));
-                GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[0].get(), ws[0].stream));
-                GLIMMER_CUDA_CHECK(cudaSetDevice(1));
-                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[1].stream, ev_tap[0].get(), 0));
-                try {
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, h_stage_res.get(), bytes,
-                                                       cudaMemcpyHostToDevice, ws[1].stream));
-                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[1].get(), ws[1].stream));
-                    stage_h2d_dev = 1;
-                    stage_h2d_pending = true;
-                } catch (...) {
-                    (void)cudaSetDevice(1);
-                    (void)cudaStreamSynchronize(ws[1].stream);
-                    stage_h2d_pending = false;
-                    throw;
+                if (peer_residual) {
+                    // GPU1 consumes the residual directly over the available peer link
+                    // (PCIe or NVLink). No D2H + H2D bounce for every layer cut.
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[0].get(), ws[0].stream));
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[1].stream, ev_tap[0].get(), 0));
+                    try {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyPeerAsync(ws[1].res, 1, ws[0].res, 0,
+                                                               bytes, ws[1].stream));
+                        GLIMMER_CUDA_CHECK(cudaEventRecord(ev_peer_res_done.get(), ws[1].stream));
+                        // GPU0 may start the next prefill chunk before GPU1 finishes.
+                        // Prevent it from overwriting the source until peer DMA completes.
+                        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[0].stream, ev_peer_res_done.get(), 0));
+                        GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+                    } catch (...) {
+                        (void)cudaSetDevice(1);
+                        (void)cudaStreamSynchronize(ws[1].stream);
+                        throw;
+                    }
+                } else {
+                    if (stage_h2d_pending) {
+                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[0].stream, ev_stage_h2d[stage_h2d_dev].get(), 0));
+                        stage_h2d_pending = false;
+                    }
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_stage_res.get(), ws[0].res, bytes,
+                                                       cudaMemcpyDeviceToHost, ws[0].stream));
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[0].get(), ws[0].stream));
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[1].stream, ev_tap[0].get(), 0));
+                    try {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, h_stage_res.get(), bytes,
+                                                           cudaMemcpyHostToDevice, ws[1].stream));
+                        GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[1].get(), ws[1].stream));
+                        stage_h2d_dev = 1;
+                        stage_h2d_pending = true;
+                    } catch (...) {
+                        (void)cudaSetDevice(1);
+                        (void)cudaStreamSynchronize(ws[1].stream);
+                        stage_h2d_pending = false;
+                        throw;
+                    }
                 }
                 if (will_use_q8_1_proj(ws[1], lw.wq, T, false)) {
                     kernels::launch_rmsnorm_q8_1(

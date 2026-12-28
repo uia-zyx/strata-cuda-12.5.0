@@ -7,6 +7,37 @@ several cards. NVIDIA is described here; AMD limits and measurements are in [AMD
 > [Tuning options](#tuning-options) · [Pipeline windows](#pipeline-windows) · [Two models on two cards](#two-models-on-two-cards) ·
 > [Limits](#limits) · [History](#history--older-measurements)
 
+## CUDA 12.5 source image: RTX 4060 and dual A40
+
+The source Docker image keeps the model's existing placement planner. On an 8 GB RTX 4060, Glimmer 30B can require
+hybrid CPU/GPU FFN even with the compact quant. A smaller context and one request slot can leave more space for
+weights; use the existing model controls rather than forcing everything into VRAM. The host worker pool uses the
+container's permitted physical cores, including sparse CPU sets.
+
+On two A40 cards without NVLink, check `nvidia-smi topo -m`. Peer access depends on the platform and driver,
+not just the GPU models. Glimmer's default residual transfer continues to use pinned host staging. To test direct
+peer DMA on a pair that allows CUDA P2P, set `GLIMMER_TAP_PINNED=0` for the source Compose invocation.
+The engine logs `dual-GPU layer transfer`; it picks direct residual copies only when both peer-access directions
+were enabled. Keep `GLIMMER_TAP_PINNED=auto` for the baseline, and `1` to force pinned staging. This is an
+experimental throughput option, not a measured improvement. Compare the same model, quant, context and requests
+on the same machine before keeping it.
+
+Glimmer's paged-batch and solo graph paths currently work on one GPU. Do not expect a layer split of that engine
+to implement continuous batching or double decode speed automatically. For a model and its KV cache that fit
+on one 48 GB card, compare the single-card route and two independently loaded model instances against a layer
+split. For a larger model, use the existing family-specific split planner. A40 is SM86; RTX 4060 is SM89.
+
+The Docker source image creates its CUDA driver cache in the persistent /data volume and does not fetch another
+engine on model launch. To compare one, two, four and eight simultaneous requests against a loaded model:
+
+```sh
+python tools/docker/benchmark_cuda125.py --url http://127.0.0.1:8791 --concurrency 1,2,4,8 --repeat 2
+```
+
+The benchmark uses the local OpenAI-compatible API and reports successful requests, wall time, completion tokens
+per second across requests, and engine timings when the server supplies them. The program does not modify models,
+download an engine, or change power limits. Compare runs with `nvidia-smi dmon -s pucmt -d 1` on the host.
+
 ## Using it
 
 **Desktop app:** choose Main, Helper or Off for each card. **Terminal:** run `strata launch` and use the Cards step, or name

@@ -5,7 +5,7 @@ import { createControl } from '../server/control-runtime.mjs';
 const controlConfig = dir => ({ dir, python: 'python3', cli: `${dir}/strata.py` });
 const report = version => ({ usable: true, engine: { version } });
 
-test('passive Windows engine status joins a pending CLI read and expires a usable result', async () => {
+test('passive engine status on all platforms joins a pending CLI read and expires a usable result', async () => {
   let time = 0;
   const reads = [];
   const control = createControl({
@@ -114,4 +114,77 @@ test('switching the installed engine invalidates the usable passive report', asy
   await control.useEngine({ family: 'sycl', folder: 'new' });
   assert.deepEqual(await control.engine({ passive: true }), report('0.1.2'));
   assert.equal(polls, 2);
+});
+
+
+test('a shape-only engine report is cached for Docker and other hosts', async () => {
+  let reads = 0;
+  const value = { usable: false, shapes: [{ shape: 'glimmer', usable: true }] };
+  const control = createControl({ control: controlConfig('/install'), run: async () => { reads++; return { code: 5, json: value }; } });
+  assert.deepEqual(await control.engine({ passive: true }), value);
+  assert.deepEqual(await control.engine({ passive: true }), value);
+  assert.equal(reads, 1);
+});
+
+test('passive downloads join one CLI read and poll idle queues less often than active queues', async () => {
+  let time = 0;
+  const reads = [];
+  const control = createControl({ control: controlConfig('/install'), now: () => time,
+    run: () => new Promise(resolve => reads.push(value => resolve({ code: 0, json: value }))) });
+  const idle = { ok: true, active: 0, items: [] };
+  const active = { ok: true, active: 1, items: [{ id: 'a', percent: 5 }] };
+  const first = control.downloadsList({ passive: true });
+  const parallel = control.downloadsList({ passive: true });
+  assert.equal(reads.length, 1);
+  reads[0](idle);
+  assert.deepEqual(await Promise.all([first, parallel]), [idle, idle]);
+  time = 9_999;
+  assert.deepEqual(await control.downloadsList({ passive: true }), idle);
+  assert.equal(reads.length, 1);
+  time = 10_000;
+  const next = control.downloadsList({ passive: true });
+  reads[1](active);
+  assert.deepEqual(await next, active);
+  time = 10_999;
+  assert.deepEqual(await control.downloadsList({ passive: true }), active);
+  assert.equal(reads.length, 2);
+  time = 11_000;
+  const fresh = control.downloadsList({ passive: true });
+  reads[2](idle);
+  assert.deepEqual(await fresh, idle);
+});
+
+test('download mutations and Control reload invalidate in-flight passive snapshots', async () => {
+  const reads = [];
+  const control = createControl({ control: controlConfig('/old'), run: async args => {
+    if (args[1] !== 'list') return { code: 0, json: { ok: true, item: { id: 'a' } } };
+    return new Promise(resolve => reads.push(value => resolve({ code: 0, json: value })));
+  }});
+  const old = control.downloadsList({ passive: true });
+  await control.downloadsAdd('/models');
+  const current = control.downloadsList({ passive: true });
+  reads[1]({ ok: true, active: 1 });
+  assert.equal((await current).active, 1);
+  reads[0]({ ok: true, active: 0 });
+  assert.equal((await old).active, 0);
+  assert.equal((await control.downloadsList({ passive: true })).active, 1);
+  await control.downloadsAction('pause', 'a');
+  const paused = control.downloadsList({ passive: true });
+  reads[2]({ ok: true, active: 0 });
+  assert.equal((await paused).active, 0);
+  assert.equal(control.reload({ find: () => controlConfig('/new') }), true);
+  const reloaded = control.downloadsList({ passive: true });
+  reads[3]({ ok: true, active: 2 });
+  assert.equal((await reloaded).active, 2);
+});
+
+test('download list failures never cache a stale or failed read', async () => {
+  let reads = 0;
+  const control = createControl({ control: controlConfig('/install'), run: async () => {
+    if (++reads === 1) throw new Error('could not start Control');
+    return { code: 0, json: { ok: true, active: 0 } };
+  }});
+  await assert.rejects(control.downloadsList({ passive: true }), /could not start Control/);
+  assert.equal((await control.downloadsList({ passive: true })).active, 0);
+  assert.equal(reads, 2);
 });

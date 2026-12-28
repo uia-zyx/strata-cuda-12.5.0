@@ -705,10 +705,12 @@ def refresh(shape: str, source: str, *, components: Path | None = None, hardware
     name = shown(shape, title)
     if updater.image_owned_components():
         try:
-            return find(shape, components, full=False, title=title).exe
-        except ec.EngineMissing:
-            emit(f"{name}: no compatible engine in the CUDA 12.5.0 image; rebuild the image with this model family enabled.")
-            return None
+            local = find(shape, components, full=False, title=title)
+            return {"ok": True, "changed": False, "status": "current", "version": local.version,
+                    "note": "The engine is part of the CUDA 12.5.0 image; rebuild the image to update it."}
+        except (ec.EngineMissing, ec.EngineIntegrityError):
+            return {"ok": False, "changed": False, "status": "missing", "version": None,
+                    "note": f"{name}: no compatible engine in the CUDA 12.5.0 image; rebuild the image with this model family enabled."}
     hw = hardware or updater.detect_hardware()
     have = newest_version(shape, components)
 
@@ -745,9 +747,15 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     without one the feed is always read.  ``progress(percent)``: the download of the package, for a screen with a bar (0.2.25: the launch's bar stayed at 0% for the whole download)."""
     from strata_control import acquisition, feed as feedmod, signing, updater
     components = Path(components) if components else ec.components_dir()
+    name = shown(shape, title)
+    if updater.image_owned_components():
+        try:
+            return find(shape, components, full=False, title=title).exe
+        except (ec.EngineMissing, ec.EngineIntegrityError):
+            emit(f"{name}: no compatible engine in the CUDA 12.5.0 image; rebuild the image with this model family enabled.")
+            return None
     hw = hardware or updater.detect_hardware()
     have = newest_version(shape, components)
-    name = shown(shape, title)
     if automatic and have and str(os.environ.get("STRATA_NO_AUTO_UPDATE") or "").strip().lower() in ("1", "true", "yes"):
         # #10274: explicit opt-out from automatic launch-time shape engine updates (keeps installed engine offline).
         try:

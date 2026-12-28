@@ -35,3 +35,18 @@ class ImageEnginePolicy(unittest.TestCase):
     def test_regular_install_policy_is_unchanged(self):
         with mock.patch.dict(os.environ, {"STRATA_ENGINE_IMAGE_ONLY": "0", "STRATA_NO_ACQUIRE": "0"}):
             updater.require_acquisition("engine")
+
+    def test_explicit_shape_refresh_preserves_result_contract_without_feed(self):
+        with mock.patch.dict(os.environ, {"STRATA_ENGINE_IMAGE_ONLY": "1"}), \
+             mock.patch.object(shape_engine, "find", return_value=mock.Mock(version="0.1.96")), \
+             mock.patch.object(updater, "open_feed", side_effect=AssertionError("no update feed")):
+            result = shape_engine.refresh("hy4", "https://example.invalid")
+            self.assertTrue(result["ok"])
+            self.assertFalse(result["changed"])
+            self.assertEqual(result["version"], "0.1.96")
+        with mock.patch.dict(os.environ, {"STRATA_ENGINE_IMAGE_ONLY": "1"}), \
+             mock.patch.object(shape_engine, "find", side_effect=engine_component.EngineMissing("missing")), \
+             mock.patch.object(updater, "open_feed", side_effect=AssertionError("no update feed")):
+            result = shape_engine.refresh("hy4", "https://example.invalid")
+            self.assertFalse(result["ok"])
+            self.assertIn("rebuild the image", result["note"])

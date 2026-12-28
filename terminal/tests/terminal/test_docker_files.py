@@ -143,7 +143,15 @@ class Dockerfiles(unittest.TestCase):
             text = f.read_text(encoding="utf-8")
             self.assertIn("HEALTHCHECK", text, f.name)
             self.assertIn("STOPSIGNAL SIGTERM", text, f.name)
-            self.assertIn('ENTRYPOINT ["/usr/bin/tini", "--", "/opt/strata/entrypoint.sh"]', text, f.name)
+            if f.name == "Dockerfile.src":
+                self.assertIn('ENTRYPOINT ["/usr/bin/tini", "--", "/opt/strata/ui-entrypoint.sh"]', text, f.name)
+                self.assertIn('CMD ["node", "/opt/strata/host/server/index.mjs", "--dist", "/opt/strata/host/dist"]', text)
+                script = (f.parent / "ui-entrypoint.sh").read_text(encoding="utf-8")
+                self.assertIn("CUDA_CACHE_PATH:-/data/cuda-cache", script)
+                self.assertIn('exec "$@"', script)
+                self.assertNotIn("curl ", script)
+            else:
+                self.assertIn('ENTRYPOINT ["/usr/bin/tini", "--", "/opt/strata/entrypoint.sh"]', text, f.name)
             self.assertIn("VOLUME [\"/data\"]", text, f.name)
             self.assertIn("STRATA_COMPONENTS_DIR=/opt/strata/components", text, f.name)
 
