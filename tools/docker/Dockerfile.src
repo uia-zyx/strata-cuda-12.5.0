@@ -157,6 +157,14 @@ RUN set -e; \
       python3 tools/packaging/binary_deps.py "$d"; \
     done
 
+# ---- 1b. the existing Strata web UI and its Node host (no model needed to boot)
+FROM node:24-bookworm-slim AS host-build
+WORKDIR /host
+COPY app/host/package*.json ./
+RUN npm ci
+COPY app/host/ ./
+RUN npm run build && npm prune --omit=dev
+
 # ---- 2. the Terminal (the release archive, built here)
 FROM ${RUNTIME_BASE} AS terminal
 ARG STRATA_COMMIT=
@@ -182,6 +190,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certifi
 COPY --from=terminal /opt/strata/terminal /opt/strata/terminal
 COPY --from=engine-build /engine/ /opt/strata/components/engine/
 COPY --from=engine-build /shapes/ /opt/strata/components/shapes/
+COPY --from=host-build /host/dist/ /opt/strata/host/dist/
+COPY --from=host-build /host/server/ /opt/strata/host/server/
+COPY --from=host-build /host/node_modules/ /opt/strata/host/node_modules/
+COPY --from=host-build /host/package.json /opt/strata/host/package.json
+COPY --from=host-build /usr/local/bin/node /usr/local/bin/node
 COPY tools/docker/entrypoint.sh tools/docker/healthcheck.sh /opt/strata/
 COPY tools/docker/strata-wrapper.sh /usr/local/bin/strata
 RUN chmod 0755 /opt/strata/entrypoint.sh /opt/strata/healthcheck.sh /usr/local/bin/strata
@@ -197,11 +210,14 @@ RUN set -e; \
     done
 ENV STRATA_COMPONENTS_DIR=/opt/strata/components STRATA_INSTALL_DIR=/data/install XDG_STATE_HOME=/data/state \
     XDG_CONFIG_HOME=/data/config HOME=/data/home PORT=8080 LANG=C.UTF-8 PYTHONUNBUFFERED=1 PYTHONNOUSERSITE=1 STRATA_IN_DOCKER=1 \
-    NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    STRATA_CONTROL_DIR=/opt/strata/terminal STRATA_PACKAGED=1 STRATA_REAL_ENGINE=1 \
+    STRATA_NO_BUNDLED_ENGINE=1 STRATA_BIND=0.0.0.0 STRATA_PORT=8791 \
+    STRATA_NO_ACQUIRE=1 STRATA_NO_AUTO_UPDATE=1
 VOLUME ["/data"]
-EXPOSE 8080
+EXPOSE 8791
 LABEL org.opencontainers.image.title="Strata" com.strata.flavor="cuda" com.strata.build="from-source" org.opencontainers.image.version="${STRATA_VERSION}"
-HEALTHCHECK --interval=30s --timeout=8s --start-period=2h --retries=3 CMD ["/opt/strata/healthcheck.sh"]
+HEALTHCHECK --interval=30s --timeout=8s --start-period=2m --retries=3 CMD ["node", "-e", "fetch('http://127.0.0.1:8791/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
 STOPSIGNAL SIGTERM
-ENTRYPOINT ["/usr/bin/tini", "--", "/opt/strata/entrypoint.sh"]
-CMD ["run"]
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "/opt/strata/host/server/index.mjs", "--dist", "/opt/strata/host/dist"]
