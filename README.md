@@ -23,6 +23,8 @@
 
 <p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
 
+> **CUDA 12.5.0 / dual NVIDIA A40 Docker edition (this fork).** Build the full engine + desktop-style web UI with `docker compose up -d --build`, then open [http://127.0.0.1:8791/#/models](http://127.0.0.1:8791/#/models). The Models screen opens with **zero models installed**, then downloads model/draft weights on demand. See [CUDA 12.5 Docker and Debian guide](docs/DOCKER_CUDA125.md), [portable offline image + volume](docs/DOCKER_CUDA125.md#move-to-another-computer-with-no-internet), [relevant fork review](docs/FORK_REVIEW_A40.md), and the [CI build](.github/workflows/cuda125-compose.yml). GPU inference on Debian 9/10 must be hardware-tested; a container cannot replace the host NVIDIA driver.
+
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
 ## Models
