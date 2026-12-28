@@ -1,0 +1,64 @@
+# CUDA 12.5.0 source build. One command: docker compose up -d --build
+# App/Host UI starts with ZERO models; downloads and drafting choices stay in the existing Models screen.
+# Requires host NVIDIA driver, Docker GPU runtime, and compatible GPU (A40 sm_86; RTX 4060 sm_89).
+name: strata-cuda125
+services:
+  strata:
+    build:
+      context: .
+      dockerfile: tools/docker/Dockerfile.src
+      args:
+        CUDA_IMAGE: nvidia/cuda:12.5.0-devel-ubuntu22.04
+        RUNTIME_BASE: ubuntu:24.04
+        CUDA_ARCHITECTURES: "${CUDA_ARCHITECTURES:-86;89}"
+        BUILD_VISION: "${BUILD_VISION:-1}"
+        BUILD_HY4: "${BUILD_HY4:-1}"
+        BUILD_INKLING: "${BUILD_INKLING:-1}"
+        BUILD_LING32: "${BUILD_LING32:-1}"
+        BUILD_NEMOCHONK: "${BUILD_NEMOCHONK:-1}"
+        BUILD_GLIMMER: "${BUILD_GLIMMER:-1}"
+        BUILD_DSV41: "${BUILD_DSV41:-1}"
+        STRATA_COMMIT: "${STRATA_COMMIT:-local}"
+    image: ${STRATA_IMAGE:-strata:cuda12.5.0-a40}
+    restart: unless-stopped
+    init: false
+    ports:
+      - "127.0.0.1:${STRATA_UI_PORT:-8791}:8791"
+    environment:
+      STRATA_PORT: "8791"
+      STRATA_BIND: "0.0.0.0"
+      STRATA_REAL_ENGINE: "1"
+      STRATA_OFFLINE: "${STRATA_OFFLINE:-0}"
+      STRATA_NO_AUTO_UPDATE: "1"
+      STRATA_NO_BUNDLED_ENGINE: "1"
+      STRATA_PACKAGED: "1"
+      STRATA_CONTROL_DIR: /opt/strata/terminal
+      STRATA_COMPONENTS_DIR: /opt/strata/components
+      STRATA_INSTALL_DIR: /data/install
+      XDG_DATA_HOME: /data
+      XDG_STATE_HOME: /data/state
+      XDG_CONFIG_HOME: /data/config
+      HOME: /data/home
+      CUDA_MODULE_LOADING: LAZY
+      CUDA_CACHE_PATH: /data/cuda-cache
+      CUDA_CACHE_MAXSIZE: "2147483648"
+      CUDA_DEVICE_MAX_CONNECTIONS: "${CUDA_DEVICE_MAX_CONNECTIONS:-8}"
+      OMP_NUM_THREADS: "${OMP_NUM_THREADS:-8}"
+      NVIDIA_VISIBLE_DEVICES: "${NVIDIA_VISIBLE_DEVICES:-all}"
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    volumes:
+      - strata-data:/data
+    shm_size: 4gb
+    stop_grace_period: 2m
+    ulimits:
+      memlock: {soft: -1, hard: -1}
+      nofile: {soft: 65536, hard: 65536}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+volumes:
+  strata-data:
