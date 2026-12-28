@@ -158,7 +158,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         CardBuf* b = new CardBuf();
         b->dev = w.dev;
         ck(cudaSetDevice(w.dev), "cudaSetDevice");
-        // FNX_HOSTRING: no peer access is ever enabled; the cards exchange through host memory
+        // FNX_HOSTRING: decode exchanges through mapped host memory; the CUDA prompt ring may opt into verified peer DMA later.
         ck(cudaStreamCreateWithFlags(&b->st, cudaStreamNonBlocking), "stream");
         own_stream(b->st);
         ck(cudaStreamCreateWithFlags(&b->st2, cudaStreamNonBlocking), "stream");
@@ -295,8 +295,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
-    std::fprintf(stderr, "fnx: HOSTRING build: the cards exchange through page-locked host memory; peer access is never enabled, "
-                         "no peer probe, IOMMU and BAR1 checks skipped\n");
+    std::fprintf(stderr, "fnx: HOSTRING decode buffers use page-locked host memory; CUDA prompt P2P is probed separately when requested\n");
     for (int c = 0; c < NCARD; ++c) {
         cb_[c]->ring.next_in = cb_[(c + 1) % NCARD]->ring.in;
         cb_[c]->ring.next_ag = cb_[(c + 1) % NCARD]->ring.ag;

@@ -12,6 +12,10 @@
 #include "engine_impl.hpp"
 #include "env.hpp"
 #include "pf_ring_plan.hpp"
+#include "pf_peer_pair.hpp"
+#if !FNX_HIP
+#include "strata/mgpu/cuda_p2p.hpp"
+#endif
 #if FNX_HIP
 #include "hip/rccl.h"
 #endif
@@ -341,6 +345,19 @@ struct Engine::Pf {
     // two sets by the sum's parity; flags [2 sets][PF_RING_STEPS], set by the previous card's stream (seq: the sum's number)
     bool ring_sm = false;
     PfRing ring_ce;                   // the chunk sums on the copy engines
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+    // Reuse the pre-existing VRAM receive and gather buffers, not remote
+    // kernel stores. The host ring buffers remain available for fallback.
+    bool peer_ring = false;
+    cudaEvent_t peer_pack = nullptr, peer_pull = nullptr, peer_sum = nullptr, peer_gather = nullptr;
+    struct PeerWork {
+        float* x = nullptr;
+        unsigned* err = nullptr;
+        cudaEvent_t done = nullptr;
+        int rows = 0;
+        bool own = false;
+    } peer_work;
+#endif
     // FNX_PF_RCCL=1 (AMD): the chunk sums through RCCL in place on ring_ce.dag[set] (rc_api: RcclApi*, rc_comm: this card's communicator). RCCL launches a group's collectives
     // at ncclGroupEnd, so what must follow a sum on its stream (the f32 conversion, the `done` event) waits in post until the prompt loop's per-card pass is closed
     bool rccl = false;
@@ -717,6 +734,82 @@ __global__ void k_pfr_addend(float* __restrict__ x, const float* __restrict__ pa
     }
 }
 
+
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+// Preserve the two-card HOSTRING's PACK -> ADD -> OUT arithmetic, including
+// its f16 rounding. Both records of every phase are enqueued before either
+// device waits on them. Receiver-driven DMA and read-completion events also
+// prevent the next chunk from overwriting data that its peer still reads.
+void pf_peer_ring_pair(Engine::Pf& a, Engine::Pf& b) {
+    Engine::Pf* pair[2] = {&a, &b};
+    if (!a.peer_work.x || !b.peer_work.x ||
+        a.peer_work.rows != b.peer_work.rows || a.peer_work.own != b.peer_work.own)
+        throw std::runtime_error("prefill: mismatched CUDA peer collective");
+    const int C = a.peer_work.rows;
+    const bool own_out = a.peer_work.own;
+    const int set[2] = {(int)(++a.seq & 1u), (int)(++b.seq & 1u)};
+    auto offset = [C](int g) { return (size_t)(g * C / 2) * N; };
+    auto count = [C](int g) { return ((g + 1) * C / 2 - g * C / 2) * N; };
+    pf_peer_pair_schedule(own_out, [&](int g, PfPeerPhase phase) {
+        Engine::Pf& p = *pair[g];
+        const Engine::Pf& q = *pair[1-g];
+        const auto& w = p.peer_work;
+        auto& r = p.ring_ce;
+        const auto& other = q.ring_ce;
+        const int mine = count(g), theirs = count(1-g), slot = set[g];
+        const size_t other_off = offset(1-g);
+        const cudaStream_t s = p.ring_st;
+        ckc(cudaSetDevice(p.dev), "peer ring device");
+        switch (phase) {
+        case PfPeerPhase::pack:
+            if (mine)
+                k_pfr_pack<<<grid_for((size_t)mine / 2), 256, 0, s>>>(
+                    (const float2*)(w.x + offset(g)), mine / 2, (__half2*)r.send, w.err);
+            ckc(cudaEventRecord(p.peer_pack, s), "peer ring pack");
+            break;
+        case PfPeerPhase::pull:
+            ckc(cudaStreamWaitEvent(s, q.peer_pack, 0), "peer ring wait pack");
+            if (theirs)
+                ckc(cudaMemcpyPeerAsync(r.din[0][slot], p.dev, other.send, q.dev,
+                                        (size_t)theirs * sizeof(__half), s), "peer ring pull");
+            ckc(cudaEventRecord(p.peer_pull, s), "peer ring pull done");
+            break;
+        case PfPeerPhase::sum:
+            if (theirs)
+                k_pfr_add<<<grid_for((size_t)theirs / 2), 256, 0, s>>>(
+                    (const __half2*)r.din[0][slot], (const float2*)(w.x + other_off),
+                    theirs / 2, (__half2*)(r.dag[slot] + other_off), w.err);
+            ckc(cudaEventRecord(p.peer_sum, s), "peer ring sum done");
+            break;
+        case PfPeerPhase::gather:
+            ckc(cudaStreamWaitEvent(s, q.peer_sum, 0), "peer ring wait sum");
+            if (mine)
+                ckc(cudaMemcpyPeerAsync(r.dag[slot] + offset(g), p.dev,
+                                        other.dag[set[1-g]] + offset(g), q.dev,
+                                        (size_t)mine * sizeof(__half), s), "peer ring gather");
+            ckc(cudaEventRecord(p.peer_gather, s), "peer ring gather done");
+            break;
+        case PfPeerPhase::output:
+            ckc(cudaStreamWaitEvent(s, q.peer_pull, 0), "peer ring send reuse");
+            if (!own_out) ckc(cudaStreamWaitEvent(s, q.peer_gather, 0), "peer ring gather reuse");
+            if (own_out) {
+                if (theirs)
+                    k_pfr_out<<<grid_for((size_t)theirs / 2), 256, 0, s>>>(
+                        (const __half2*)(r.dag[slot] + other_off),
+                        (float2*)(w.x + other_off), theirs / 2);
+            } else if (C > 0) {
+                k_pfr_out<<<grid_for((size_t)C * N / 2), 256, 0, s>>>(
+                    (const __half2*)r.dag[slot], (float2*)w.x, C * N / 2);
+            }
+            ckc(cudaEventRecord(w.done, s), "peer ring complete");
+            break;
+        }
+        ckc(cudaGetLastError(), "peer ring");
+    });
+    a.peer_work = {};
+    b.peer_work = {};
+}
+#endif
 
 // the sum of x (C rows of N) over the cards on card g, one way round (each card's link is busy both ways already: it
 // sends to g + 1 while it takes from g - 1; measured, the other direction at once halves both)
@@ -1222,6 +1315,32 @@ void Engine::prefill_alloc() {
         { const char* sk = std::getenv("FNX_PF_SEND"); r.send_kernel = sk && std::strcmp(sk, "kernel") == 0; }
         r.plan = r.direct ? pf_ring_plan_direct(NCARD, c) : pf_ring_plan(NCARD, c);
     }
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+    // Keep every explicit specialized transport and the default HOSTRING.
+    if (NCARD == 2 && strata::mgpu::cuda_peer::policy() == strata::mgpu::cuda_peer::Policy::verified) {
+        bool eligible = true;
+        for (Pf* p : pf_) {
+            const PfRing& r = p->ring_ce;
+            eligible = eligible && p->overlap && !p->ring_sm && r.dma && !r.dma_check && !r.send_kernel && !r.direct;
+        }
+        if (eligible && strata::mgpu::cuda_peer::enable_verified_pair(pf_[0]->dev, pf_[1]->dev, "FNX prompt ring")) {
+            bool events_ok = true;
+            for (Pf* p : pf_) {
+                if (cudaSetDevice(p->dev) != cudaSuccess) { events_ok = false; (void)cudaGetLastError(); break; }
+                for (cudaEvent_t* e : {&p->peer_pack, &p->peer_pull, &p->peer_sum, &p->peer_gather}) {
+                    if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
+                        events_ok = false; (void)cudaGetLastError(); break;
+                    }
+                    own_event(*e);
+                }
+                if (!events_ok) break;
+            }
+            for (Pf* p : pf_) p->peer_ring = events_ok;
+            std::fprintf(stderr, "fnx: CUDA prompt ring: %s\n", events_ok
+                         ? "verified peer DMA with cross-device events" : "event allocation failed; HOSTRING retained");
+        }
+    }
+#endif
     // the flags as cudaMalloc left them could hold anything, and a wait passes on any flag >= its number
     const long long seq0 = env_int("FNX_PF_SEQ_START", 0);
     if (seq0 < 0 || seq0 > (long long) UINT32_MAX)
@@ -1419,6 +1538,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaSetDevice(cb_[c]->dev), "set");
             f(c, *cb_[c], m_.cards[c], *pf_[c]);
         }
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        // Every source event is recorded before its peer enqueues a wait.
+        if (NCARD == 2 && pf_[0]->peer_ring && (pf_[0]->peer_work.x || pf_[1]->peer_work.x))
+            pf_peer_ring_pair(*pf_[0], *pf_[1]);
+#endif
 #if FNX_HIP
         if (rc) {   // the group's collectives launch now; what follows each sum on its stream is enqueued after them
             const int r = rc->GroupEnd();
@@ -1520,6 +1644,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         if (m) k_pfr_addend<<<grid_for((size_t) rows * N), 256, 0, b.st>>>(x, m->part, m->topw, m->logits, rows);
         ckc(cudaEventRecord(p.ev_go[j], b.st), "ring go");
         ckc(cudaStreamWaitEvent(p.ring_st, p.ev_go[j], 0), "ring go");
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        if (p.peer_ring) {
+            if (p.peer_work.x) throw std::runtime_error("prefill: CUDA peer sum was not submitted");
+            p.peer_work = {x, b.ring.err, done, rows, own};
+            return;
+        }
+#endif
         pf_ring(p, c, x, rows, nullptr, b.ring.err, p.ring_st, own);
         if (p.rccl) p.post.push_back([&p, done] { ckc(cudaEventRecord(done, p.ring_st), "ring done"); });   // after the sum's conversion, once the group is closed
         else ckc(cudaEventRecord(done, p.ring_st), "ring done");

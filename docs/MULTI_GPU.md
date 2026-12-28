@@ -32,7 +32,7 @@ to try this option; P2P is not guaranteed on PCIe.
 | DeepSeek V4.1 | Serial layer and multi-draft hand-offs (residuals and associated metadata). Serial compressed KV/index replication; threaded two-stage decode and non-yieldable chunk hand-offs use cross-device event ordering. Tensor-parallel, yieldable/layer-major/YOCO prompts, threaded KV exchange and head fan-out remain mapped/staged. |
 | Hy4 | Expert VRAM pool copies now have the same pair test and an explicit pinned staging fallback. This does not turn the currently separate cache pool into an active layer-split path. |
 | Inkling | The CUDA runner's existing layer-stage and dual-expert direct transfer paths use the shared pair check. Forced pinned staging takes precedence. The alternative host-driven expert schedule is unchanged. |
-| FNX specialized HOSTRING build | Deliberately remains host-mapped; its GPU-store protocol is not an async copy hand-off. |
+| FNX specialized HOSTRING build | Two-card overlapped CUDA prompt sums use verified peer DMA and cross-device events (the existing f16 reduce-scatter/gather arithmetic and buffers). Decode, attention exchanges, hyper-connection swaps, explicit specialized prompt transports and builds with more cards retain HOSTRING. |
 | Ling32 and other single-device paths | No peer copy to optimize. Use independent replicas for requests when the model fits. |
 
 A CUDA test build includes `cuda_peer_handoff_gpu_test` (it checks both directions, repeated DMA and event reuse; skips if a verified two-device link is unavailable). Run it with `ctest -R cuda_peer_handoff_gpu_test --output-on-failure` in the CUDA build directory. The CPU-only `peer_handoff_epoch_test` checks the submission handshake, timeouts, failure propagation and sequence wraparound.

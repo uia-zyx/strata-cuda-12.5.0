@@ -6,9 +6,8 @@
 # and the attention tiles (src/hip/mma.h, moe_mma.cuh), the driver's stream memory operations through hipStreamWrite/WaitValue32
 # (src/hip/cuda.h), the rest through the tree's hip_compat shim plus src/hip/fnx_hip.h.
 #
-# No card ever writes into another card's memory: the buffers the cards exchange sums through live in page-locked host
-# memory (src/engine.cu, src/prefill.cu), so no peer access is enabled, and tests/split/test_split_no_peer.py fails the
-# build's tests if a peer API call appears in this directory.
+# HOSTRING remains the default CUDA transport. The opt-in STRATA_CUDA_P2P=1 two-card prompt ring uses verified peer DMA
+# and cross-device events; decode and specialized schedules retain their mapped-host protocol. HIP retains its own policy.
 #
 #   STRATA_SPLIT_CARDS   card counts to build, e.g. "2;3" (default "2": 3 and 4 cards have not been run with the host exchange)
 #   STRATA_SPLIT_ARCH    the one compute capability the kernels are built for (default: the first number in CMAKE_CUDA_ARCHITECTURES, else 86);
@@ -172,7 +171,7 @@ endif()
 # the CPU unit tests sFNX ships (split rule, ring plan, card checks, batch plan, rope, input parser): plain C++, no GPU
 if(STRATA_BUILD_TESTS)
   list(GET STRATA_SPLIT_CARDS 0 _n0)
-  foreach(_tt expert_residency_test batch_plan_test pf_ring_plan_test pf_pick_test card_check_test rope_test sfnx_input_test peer_policy_test rccl_policy_test selftest_policy_test memlock_test)
+  foreach(_tt expert_residency_test batch_plan_test pf_ring_plan_test pf_peer_pair_test pf_pick_test card_check_test rope_test sfnx_input_test peer_policy_test rccl_policy_test selftest_policy_test memlock_test)
     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
     target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools)
     target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0)
