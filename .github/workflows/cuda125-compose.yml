@@ -24,6 +24,10 @@ on:
         default: "86;89"
         required: true
 
+concurrency:
+  group: cuda125-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
 permissions:
   contents: write
   packages: write
