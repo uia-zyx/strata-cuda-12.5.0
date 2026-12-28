@@ -1,0 +1,14 @@
+# Optional second Compose file for strict network isolation after all weights
+# and drafter files have been downloaded and tested.
+# Use with compose.release.yaml and the bundle's .env:
+#   docker compose -f compose.release.yaml -f compose.offline.yaml up -d --pull never
+# Verify loopback UI availability on your Docker/OS version before relying on it.
+services:
+  strata:
+    networks: [strata-offline]
+    environment:
+      STRATA_OFFLINE: "1"
+      STRATA_NO_AUTO_UPDATE: "1"
+networks:
+  strata-offline:
+    internal: true
