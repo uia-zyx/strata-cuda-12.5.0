@@ -16,6 +16,7 @@
 #include "ds4_ring_link.hpp"
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_model.hpp"
+#include "strata/mgpu/cuda_p2p.hpp"
 #include "ds4_pick_rule.hpp"
 #include "ds4_experts_rule.hpp"
 #include "ds4_engram_io.hpp"
@@ -1269,6 +1270,7 @@ struct Model::Impl {
     Pack pk;
     Geo g;
     std::vector<Dev> devs;
+    std::vector<std::vector<bool>> direct_peer;  // verified CUDA pairs, serial hand-offs only
     struct PeerDev {
         Dev d;
         float* h_ed = nullptr;   // pinned [kWin * kPicks * dim]
@@ -2988,6 +2990,15 @@ struct Model::Impl {
             peer_ids.assign(ids.begin() + 1, ids.end());
             ids.resize(1);
         }
+        direct_peer.assign(ids.size(), std::vector<bool>(ids.size(), false));
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        if (strata::mgpu::cuda_peer::policy() == strata::mgpu::cuda_peer::Policy::verified) {
+            for (size_t a = 0; a < ids.size(); ++a)
+                for (size_t b = a + 1; b < ids.size(); ++b)
+                    direct_peer[a][b] = direct_peer[b][a] =
+                        strata::mgpu::cuda_peer::enable_verified_pair(ids[a], ids[b], "ds4 serial split");
+        }
+#endif
         devs.resize(ids.size());
         if (prof_on) prof_pool.resize((size_t) ndev);
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -11860,14 +11871,29 @@ struct Model::Impl {
             if (l.dev != cur) {   // (DS4_DRAFT_DEV: the next block on another card, through pinned host memory)
                 Dev& a = devs[(size_t) cur];
                 Dev& b = devs[(size_t) l.dev];
-                cudaSetDevice(a.id);
-                CK(cudaMemcpyAsync(a.bounce, a.h, nh, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(a.bounce + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaEventRecord(a.ev_out, a.st));
-                cudaSetDevice(b.id);
-                CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
-                CK(cudaMemcpyAsync(b.h, a.bounce, nh, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.pre, a.bounce + nh, np, cudaMemcpyHostToDevice, b.st));
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+                if (direct_peer[(size_t)cur][(size_t)l.dev]) {
+                    CK(cudaSetDevice(b.id));
+                    CK(cudaEventRecord(b.ev_out, b.st));  // destination's old readers
+                    CK(cudaSetDevice(a.id));
+                    CK(cudaStreamWaitEvent(a.st, b.ev_out, 0));
+                    CK(cudaMemcpyPeerAsync(b.h, b.id, a.h, a.id, nh, a.st));
+                    CK(cudaMemcpyPeerAsync(b.pre, b.id, a.pre, a.id, np, a.st));
+                    CK(cudaEventRecord(a.ev_out, a.st));
+                    CK(cudaSetDevice(b.id));
+                    CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
+                } else
+#endif
+                {
+                    cudaSetDevice(a.id);
+                    CK(cudaMemcpyAsync(a.bounce, a.h, nh, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaMemcpyAsync(a.bounce + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaEventRecord(a.ev_out, a.st));
+                    cudaSetDevice(b.id);
+                    CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
+                    CK(cudaMemcpyAsync(b.h, a.bounce, nh, cudaMemcpyHostToDevice, b.st));
+                    CK(cudaMemcpyAsync(b.pre, a.bounce + nh, np, cudaMemcpyHostToDevice, b.st));
+                }
                 cur = l.dev;
             }
             if (!layer(l, 0, 0, NR, dp, err)) return false;
@@ -14311,18 +14337,35 @@ struct Model::Impl {
                 cudaSetDevice(a.id);
                 const size_t nh = (size_t) T * H * D * 4, np = (size_t) T * 8 * 4, nk = (size_t) T * topk_stride() * 4,
                              nc = (size_t) T * cand_stride() * 4;
-                uint8_t* bb = a.bounce;
-                CK(cudaMemcpyAsync(bb, a.h, nh, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(bb + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(bb + nh + np, a.topk, nk, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(bb + nh + np + nk, a.cand, nc, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaEventRecord(a.ev_out, a.st));
-                cudaSetDevice(b.id);
-                CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
-                CK(cudaMemcpyAsync(b.h, bb, nh, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.pre, bb + nh, np, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.topk, bb + nh + np, nk, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.cand, bb + nh + np + nk, nc, cudaMemcpyHostToDevice, b.st));
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+                if (direct_peer[(size_t)cur][(size_t)l.dev]) {
+                    CK(cudaSetDevice(b.id));
+                    CK(cudaEventRecord(b.ev_out, b.st));
+                    CK(cudaSetDevice(a.id));
+                    CK(cudaStreamWaitEvent(a.st, b.ev_out, 0));
+                    CK(cudaMemcpyPeerAsync(b.h, b.id, a.h, a.id, nh, a.st));
+                    CK(cudaMemcpyPeerAsync(b.pre, b.id, a.pre, a.id, np, a.st));
+                    CK(cudaMemcpyPeerAsync(b.topk, b.id, a.topk, a.id, nk, a.st));
+                    CK(cudaMemcpyPeerAsync(b.cand, b.id, a.cand, a.id, nc, a.st));
+                    CK(cudaEventRecord(a.ev_out, a.st));
+                    CK(cudaSetDevice(b.id));
+                    CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
+                } else
+#endif
+                {
+                    uint8_t* bb = a.bounce;
+                    CK(cudaMemcpyAsync(bb, a.h, nh, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaMemcpyAsync(bb + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaMemcpyAsync(bb + nh + np, a.topk, nk, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaMemcpyAsync(bb + nh + np + nk, a.cand, nc, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaEventRecord(a.ev_out, a.st));
+                    cudaSetDevice(b.id);
+                    CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
+                    CK(cudaMemcpyAsync(b.h, bb, nh, cudaMemcpyHostToDevice, b.st));
+                    CK(cudaMemcpyAsync(b.pre, bb + nh, np, cudaMemcpyHostToDevice, b.st));
+                    CK(cudaMemcpyAsync(b.topk, bb + nh + np, nk, cudaMemcpyHostToDevice, b.st));
+                    CK(cudaMemcpyAsync(b.cand, bb + nh + np + nk, nc, cudaMemcpyHostToDevice, b.st));
+                }
                 cur = l.dev;
             }
             if (!tap(devs[(size_t) l.dev], il, T, err, !graphs)) return false;

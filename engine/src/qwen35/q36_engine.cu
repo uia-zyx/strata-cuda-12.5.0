@@ -24,6 +24,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/mgpu/cuda_p2p.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/q36_prompt_route.hpp"
 #include "strata/prefill/gemm.hpp"
@@ -4155,6 +4156,12 @@ static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err)
     }
     CK(cudaMemset(arena, 0, total));
     E.peer.device = E.peer_device;
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+    const auto peer_policy = strata::mgpu::cuda_peer::policy();
+    if (peer_policy != strata::mgpu::cuda_peer::Policy::legacy)
+        E.peer.xq_peer_copy = peer_policy == strata::mgpu::cuda_peer::Policy::verified &&
+            strata::mgpu::cuda_peer::enable_verified_pair(prev, E.peer.device, "strata-q36");
+#endif
     E.peer.slots = (int) S;
     E.peer.arena = arena;
     E.peer.bytes = total;

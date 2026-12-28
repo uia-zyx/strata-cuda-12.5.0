@@ -1,5 +1,6 @@
 // ncx_peer.cu - two-GPU routed experts for ncx (see ncx_peer.hpp)
 #include "ncx_peer.hpp"
+#include "../../../include/strata/mgpu/cuda_p2p.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -309,19 +310,31 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     int ndev = 0;
     PCK(cudaGetDeviceCount(&ndev));
     if (dev1 < 0 || dev1 >= ndev || dev1 == dev0) { err = "peer device " + std::to_string(dev1) + " is not a second visible CUDA device"; return false; }
-    int c01 = 0, c10 = 0;
-    PCK(cudaDeviceCanAccessPeer(&c01, dev0, dev1));
-    PCK(cudaDeviceCanAccessPeer(&c10, dev1, dev0));
-    p2p_ = c01 && c10 && !force_staged;
-    if (const char* v = std::getenv("NCX_PEER_STAGED")) if (std::atoi(v)) p2p_ = false;
-    if (p2p_) {
-        PCK(cudaSetDevice(dev0));
-        cudaError_t e = cudaDeviceEnablePeerAccess(dev1, 0);
-        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) p2p_ = false;
-        PCK(cudaSetDevice(dev1));
-        e = cudaDeviceEnablePeerAccess(dev0, 0);
-        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) p2p_ = false;
-        cudaGetLastError();
+    bool shared_peer_policy = false;
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+    const auto peer_policy = strata::mgpu::cuda_peer::policy();
+    shared_peer_policy = peer_policy != strata::mgpu::cuda_peer::Policy::legacy;
+    if (shared_peer_policy) {
+        const char* staged = std::getenv("NCX_PEER_STAGED");
+        p2p_ = peer_policy == strata::mgpu::cuda_peer::Policy::verified && !force_staged &&
+               !(staged && std::atoi(staged)) && strata::mgpu::cuda_peer::enable_verified_pair(dev0, dev1, "ncx");
+    }
+#endif
+    if (!shared_peer_policy) {
+        int c01 = 0, c10 = 0;
+        PCK(cudaDeviceCanAccessPeer(&c01, dev0, dev1));
+        PCK(cudaDeviceCanAccessPeer(&c10, dev1, dev0));
+        p2p_ = c01 && c10 && !force_staged;
+        if (const char* v = std::getenv("NCX_PEER_STAGED")) if (std::atoi(v)) p2p_ = false;
+        if (p2p_) {
+            PCK(cudaSetDevice(dev0));
+            cudaError_t e = cudaDeviceEnablePeerAccess(dev1, 0);
+            if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) p2p_ = false;
+            PCK(cudaSetDevice(dev1));
+            e = cudaDeviceEnablePeerAccess(dev0, 0);
+            if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) p2p_ = false;
+            cudaGetLastError();
+        }
     }
     sz_ids_ = (size_t)tmax * 10 * 4;
     sz_lat_ = (size_t)tmax * 768 * 2;

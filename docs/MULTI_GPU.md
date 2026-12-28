@@ -15,12 +15,28 @@ weights; use the existing model controls rather than forcing everything into VRA
 container's permitted physical cores, including sparse CPU sets.
 
 On two A40 cards without NVLink, check `nvidia-smi topo -m`. Peer access depends on the platform and driver,
-not just the GPU models. Glimmer's default residual transfer continues to use pinned host staging. To test direct
-peer DMA on a pair that allows CUDA P2P, set `GLIMMER_TAP_PINNED=0` for the source Compose invocation.
-The engine logs `dual-GPU layer transfer`; it picks direct residual copies only when both peer-access directions
-were enabled. Keep `GLIMMER_TAP_PINNED=auto` for the baseline, and `1` to force pinned staging. This is an
-experimental throughput option, not a measured improvement. Compare the same model, quant, context and requests
-on the same machine before keeping it.
+not just the GPU models. Set one source Compose environment variable, `STRATA_CUDA_P2P=1`, to opt into verified
+direct peer transfer for the CUDA engines that have such a path. Unset or `auto` keeps each engine's existing behavior.
+`0` selects the staged path in the engines covered below. A pair must pass the existing topology/IOMMU gate,
+bidirectional CUDA access/enable, and a byte-exact test copy in each direction. If verification fails, the
+existing host route is kept. The test allocates only temporary buffers and does not change model memory profiles.
+The engine log identifies the pair and its decision. No NVLink, host driver change or toolkit upgrade is required
+to try this option; P2P is not guaranteed on PCIe.
+
+| CUDA route | What the common switch controls |
+| --- | --- |
+| Shared Strata engine (Qwen Flash-Next and other models using the main engine) | Existing split decode hand-off, eligible prompt hand-off, shared peer expert route. Explicit piecewise prompt and other specialized schedules retain their existing paths. |
+| Glimmer | Residual stream and tap staging; the explicit `GLIMMER_TAP_PINNED=1` still takes precedence. |
+| NemoChonk / NCX | Existing layer hand-off and peer expert copy paths. `NCX_PEER_STAGED` and forced staging still take precedence. |
+| Qwen3.6 / Ornith | Existing peer activation copy; the model's other CPU/expert operations are unchanged. |
+| DeepSeek V4.1 | Serial layer and multi-draft hand-offs (residuals and associated metadata). Threaded/tensor-parallel mapped-host paths and head fan-out remain as before. |
+| Hy4 | Expert VRAM pool copies now have the same pair test and an explicit pinned staging fallback. This does not turn the currently separate cache pool into an active layer-split path. |
+| Inkling | Standardized pair capability check for its dual-GPU expert backend; host-driven expert input/output is unchanged. |
+| FNX specialized HOSTRING build | Deliberately remains host-mapped; its GPU-store protocol is not an async copy hand-off. |
+| Ling32 and other single-device paths | No peer copy to optimize. Use independent replicas for requests when the model fits. |
+
+This is an experimental cross-family option, not a measured acceleration. Do not expect every architecture to have
+the same compute graph. Compare the same quant, context and workload before keeping it enabled. 
 
 Glimmer's paged-batch and solo graph paths currently work on one GPU. Do not expect a layer split of that engine
 to implement continuous batching or double decode speed automatically. For a model and its KV cache that fit

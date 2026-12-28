@@ -5,6 +5,7 @@
 // Copyright (c) 2026 Peasant Smith, OscarSheng, alesha-pro, cobra91 and the Project Maya contributors
 // Copyright (c) 2026 Baptiste Rajaut, merbanan, and the Strata contributors
 #include "ep_dual_gpu.h"
+#include "strata/mgpu/cuda_p2p.hpp"
 #include "hybrid_doorbell.h"
 
 #include <cublas_v2.h>
@@ -740,7 +741,14 @@ public:
             EP_CK(cudaStreamCreate(&streams_[g]));
         }
         p2p_ok_ = false;
-        if (n_gpus_ >= 2) {
+        bool shared_peer_policy = false;
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        const auto peer_policy = strata::mgpu::cuda_peer::policy();
+        shared_peer_policy = peer_policy != strata::mgpu::cuda_peer::Policy::legacy;
+        if (n_gpus_ >= 2 && peer_policy == strata::mgpu::cuda_peer::Policy::verified)
+            p2p_ok_ = strata::mgpu::cuda_peer::enable_verified_pair(gpu_ids_[0], gpu_ids_[1], "inkling2");
+#endif
+        if (n_gpus_ >= 2 && !shared_peer_policy) {
             int p01 = 0, p10 = 0;
             cudaDeviceCanAccessPeer(&p01, gpu_ids_[0], gpu_ids_[1]);
             cudaDeviceCanAccessPeer(&p10, gpu_ids_[1], gpu_ids_[0]);

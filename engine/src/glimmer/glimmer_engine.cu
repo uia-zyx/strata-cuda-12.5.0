@@ -20,6 +20,7 @@
 #include "glimmer_dp4a_pp.cuh"
 #include "glimmer_dp4a_t16.cuh"
 #include "glimmer_engine.hpp"
+#include "strata/mgpu/cuda_p2p.hpp"
 #include "glimmer_flash_attn_tc.cuh"
 #include "glimmer_fp4_tc.cuh"
 #include "glimmer_host_pool.hpp"
@@ -2241,20 +2242,31 @@ struct GlimmerEngine::Impl {
 
         // 8. Dual-GPU peer access & events.
         if (model.num_gpus == 2) {
-            int can01 = 0, can10 = 0;
-            cudaDeviceCanAccessPeer(&can01, 0, 1);
-            cudaDeviceCanAccessPeer(&can10, 1, 0);
-            if (can01 && can10) {
-                cudaSetDevice(0);
-                const cudaError_t e0 = cudaDeviceEnablePeerAccess(1, 0);
-                if (e0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-                cudaSetDevice(1);
-                const cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
-                if (e1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-                p2p_ok = (e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled) &&
-                         (e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled);
+            bool shared_peer_policy = false;
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+            const auto peer_policy = strata::mgpu::cuda_peer::policy();
+            shared_peer_policy = peer_policy != strata::mgpu::cuda_peer::Policy::legacy;
+            if (peer_policy == strata::mgpu::cuda_peer::Policy::verified && flags.tap_pinned_override != 1)
+                p2p_ok = strata::mgpu::cuda_peer::enable_verified_pair(0, 1, "glimmer");
+#endif
+            if (!shared_peer_policy) {
+                int can01 = 0, can10 = 0;
+                cudaDeviceCanAccessPeer(&can01, 0, 1);
+                cudaDeviceCanAccessPeer(&can10, 1, 0);
+                if (can01 && can10) {
+                    cudaSetDevice(0);
+                    const cudaError_t e0 = cudaDeviceEnablePeerAccess(1, 0);
+                    if (e0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                    cudaSetDevice(1);
+                    const cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
+                    if (e1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                    p2p_ok = (e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled) &&
+                             (e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled);
+                }
             }
-            if (flags.tap_pinned_override >= 0) {
+            if (shared_peer_policy) {
+                tap_pinned = !p2p_ok;
+            } else if (flags.tap_pinned_override >= 0) {
                 tap_pinned = (flags.tap_pinned_override != 0);
             } else {
                 // Auto-enable pinned host bounce on non-P2P dual-GPU topologies (avoids ~150ms PCIe cudaMemcpyDefault stalls).
@@ -2270,7 +2282,7 @@ struct GlimmerEngine::Impl {
             ev_stage_h2d[1].create(1, cudaEventDisableTiming);
             // Keep the measured/default residual path unchanged. The existing explicit
             // non-staged tap override also opts into peer residuals when P2P is supported.
-            peer_residual = p2p_ok && flags.tap_pinned_override == 0;
+            peer_residual = p2p_ok && (shared_peer_policy || flags.tap_pinned_override == 0);
             if (peer_residual) ev_peer_res_done.create(1, cudaEventDisableTiming);
             std::fprintf(stderr, "[glimmer] dual-GPU layer transfer: %s (P2P capability=%d)\n",
                          peer_residual ? "direct CUDA peer copy" : "pinned host staging",

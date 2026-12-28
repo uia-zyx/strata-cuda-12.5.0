@@ -2,6 +2,7 @@
 // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
+#include "strata/mgpu/cuda_p2p.hpp"
 #include "nc_elastic.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
@@ -3340,6 +3341,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     impl_->p2p_pair.assign((size_t)n_gpus, false);
     int p2p_links = 0;
     for (int i = 1; i < n_gpus; ++i) {
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        const auto peer_policy = strata::mgpu::cuda_peer::policy();
+        if (peer_policy != strata::mgpu::cuda_peer::Policy::legacy) {
+            const bool enabled = peer_policy == strata::mgpu::cuda_peer::Policy::verified &&
+                strata::mgpu::cuda_peer::enable_verified_pair(impl_->gpus[(size_t)(i-1)].dev_id, impl_->gpus[(size_t)i].dev_id, "nemochonk");
+            impl_->p2p_pair[(size_t)i] = enabled;
+            if (enabled) ++p2p_links;
+            continue;
+        }
+#endif
         int can_ab = 0, can_ba = 0;
         cudaDeviceCanAccessPeer(&can_ab, impl_->gpus[(size_t)(i - 1)].dev_id, impl_->gpus[(size_t)i].dev_id);
         cudaDeviceCanAccessPeer(&can_ba, impl_->gpus[(size_t)i].dev_id, impl_->gpus[(size_t)(i - 1)].dev_id);

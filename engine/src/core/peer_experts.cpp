@@ -1,5 +1,6 @@
 // src/core/peer_experts.cpp - see include/strata/core/peer_experts.hpp.
 #include "strata/core/peer_experts.hpp"
+#include "strata/mgpu/cuda_p2p.hpp"
 
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/p2p_safe.hpp"
@@ -202,32 +203,42 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     src_ = &src;
     res_.assign((size_t) (n_layers * n_expert), kNotResident);
     {   // direct access both ways (NVLink or another P2P path): the prompt path copies activations and results over it
-        int a = 0, b = 0;
-        cudaDeviceCanAccessPeer(&a, primary_device(), device);
-        cudaDeviceCanAccessPeer(&b, device, primary_device());
-        if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && std::atoi(np) != 0) a = 0;   // test knob: pretend the pair has no P2P
-        p2p_ = a && b;
-        if (p2p_ && !p2p_topology_safe(primary_device(), device)) {
-            std::fprintf(stderr, "strata: peer GPU %d: GPUs sit behind a PCIe host bridge (PHB/SYS, no shared PCIe switch or NVLink); "
-                                 "using portable host-pinned staging instead of P2P (STRATA_PEER_NO_P2P=0 overrides)\n", device);
-            p2p_ = false;
-        }
-        if (p2p_) {
-            On on0(primary_device());
-            cudaError_t e0 = cudaDeviceEnablePeerAccess(device, 0);
-            if (e0 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e0 = cudaSuccess; }
-            On on1(device);
-            cudaError_t e1 = cudaDeviceEnablePeerAccess(primary_device(), 0);
-            if (e1 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e1 = cudaSuccess; }
-            p2p_ = e0 == cudaSuccess && e1 == cudaSuccess;
-            // recommend, never force: the direct path is used only if a test copy each way arrives exact (#2666)
-            if (p2p_ && !p2p_copies_data(device)) {
-                std::fprintf(stderr, "strata: peer GPU %d: peer access is enabled but a test copy between the two GPUs arrived wrong "
-                                     "(a host bridge between them, no real P2P): the prompt path takes the host route instead "
-                                     "(STRATA_PEER_NO_P2P=1 does that by hand)\n", device);
-                { On q0(primary_device()); cudaDeviceDisablePeerAccess(device); cudaGetLastError(); }
-                { On q1(device); cudaDeviceDisablePeerAccess(primary_device()); cudaGetLastError(); }
+        bool shared_peer_policy = false;
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        const auto peer_policy = strata::mgpu::cuda_peer::policy();
+        shared_peer_policy = peer_policy != strata::mgpu::cuda_peer::Policy::legacy;
+        if (shared_peer_policy)
+            p2p_ = peer_policy == strata::mgpu::cuda_peer::Policy::verified &&
+                   strata::mgpu::cuda_peer::enable_verified_pair(primary_device(), device, "strata peer experts");
+#endif
+        if (!shared_peer_policy) {
+            int a = 0, b = 0;
+            cudaDeviceCanAccessPeer(&a, primary_device(), device);
+            cudaDeviceCanAccessPeer(&b, device, primary_device());
+            if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && std::atoi(np) != 0) a = 0;   // test knob: pretend the pair has no P2P
+            p2p_ = a && b;
+            if (p2p_ && !p2p_topology_safe(primary_device(), device)) {
+                std::fprintf(stderr, "strata: peer GPU %d: GPUs sit behind a PCIe host bridge (PHB/SYS, no shared PCIe switch or NVLink); "
+                                     "using portable host-pinned staging instead of P2P (STRATA_PEER_NO_P2P=0 overrides)\n", device);
                 p2p_ = false;
+            }
+            if (p2p_) {
+                On on0(primary_device());
+                cudaError_t e0 = cudaDeviceEnablePeerAccess(device, 0);
+                if (e0 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e0 = cudaSuccess; }
+                On on1(device);
+                cudaError_t e1 = cudaDeviceEnablePeerAccess(primary_device(), 0);
+                if (e1 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e1 = cudaSuccess; }
+                p2p_ = e0 == cudaSuccess && e1 == cudaSuccess;
+                // recommend, never force: the direct path is used only if a test copy each way arrives exact (#2666)
+                if (p2p_ && !p2p_copies_data(device)) {
+                    std::fprintf(stderr, "strata: peer GPU %d: peer access is enabled but a test copy between the two GPUs arrived wrong "
+                                         "(a host bridge between them, no real P2P): the prompt path takes the host route instead "
+                                         "(STRATA_PEER_NO_P2P=1 does that by hand)\n", device);
+                    { On q0(primary_device()); cudaDeviceDisablePeerAccess(device); cudaGetLastError(); }
+                    { On q1(device); cudaDeviceDisablePeerAccess(primary_device()); cudaGetLastError(); }
+                    p2p_ = false;
+                }
             }
         }
     }

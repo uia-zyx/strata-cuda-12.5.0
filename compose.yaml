@@ -50,6 +50,9 @@ services:
       CUDA_CACHE_PATH: /data/cuda-cache
       CUDA_CACHE_MAXSIZE: "2147483648"
       CUDA_DEVICE_MAX_CONNECTIONS: "${CUDA_DEVICE_MAX_CONNECTIONS:-8}"
+      # One experimental switch for CUDA engines with a peer transfer path:
+      # auto = original per-family behavior; 1 = verified direct where safe; 0 = staged where supported.
+      STRATA_CUDA_P2P: "${STRATA_CUDA_P2P:-auto}"
       # Optional dual-GPU Glimmer peer residual experiment: 0 requests direct peer copies if supported.
       # auto keeps the existing residual staging path; 1 forces pinned host transfers.
       GLIMMER_TAP_PINNED: "${GLIMMER_TAP_PINNED:-auto}"

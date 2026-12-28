@@ -90,6 +90,7 @@
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/mgpu/cuda_p2p.hpp"
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
@@ -17740,7 +17741,22 @@ int main(int argc, char** argv) {
                     const char* v = ::strata::program::RuntimeConfig::value("STRATA_P2P_HANDOFF");
                     return v != nullptr && v[0] != '\0' && v[0] != '0';
                 }();
-                if (p2p_handoff && !split_same && dev_from != dev_to) {
+                bool shared_peer_policy = false;
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+                const auto peer_policy = strata::mgpu::cuda_peer::policy();
+                shared_peer_policy = peer_policy != strata::mgpu::cuda_peer::Policy::legacy;
+                if (peer_policy == strata::mgpu::cuda_peer::Policy::verified && !split_same && dev_from != dev_to &&
+                    strata::mgpu::cuda_peer::enable_verified_pair(dev_from, dev_to, "strata decode split")) {
+                    const strata::core::OnDevice on_dst(dev_to);
+                    if (cudaMalloc((void**) &h, hb) == cudaSuccess && cudaMemset(h, 0, hb) == cudaSuccess) {
+                        p2p_allocated = true;
+                    } else {
+                        cudaGetLastError();
+                        if (h != nullptr) { cudaFree(h); h = nullptr; }
+                    }
+                }
+#endif
+                if (!shared_peer_policy && p2p_handoff && !split_same && dev_from != dev_to) {
                     int can01 = 0, can10 = 0;
                     if (cudaDeviceCanAccessPeer(&can01, dev_from, dev_to) == cudaSuccess &&
                         cudaDeviceCanAccessPeer(&can10, dev_to, dev_from) == cudaSuccess && can01 && can10) {

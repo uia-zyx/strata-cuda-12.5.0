@@ -76,6 +76,7 @@
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/mgpu/cuda_p2p.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/platform/aux_cpus.hpp"
 
@@ -2041,7 +2042,9 @@ struct Prefill::Impl {
     int hand_pieces = 0;
     cudaEvent_t hand_done[2] = {};
     cudaEvent_t hand_ev[2][kHandPiecesMax] = {};
-    cudaEvent_t p2p_ev = nullptr;         // layer split: async NVLink P2P hand-off completion event
+    cudaEvent_t p2p_ev = nullptr;         // layer split: async P2P hand-off completion event
+    int p2p_next_device = -1;             // cache the verified startup/pair decision
+    bool p2p_next_verified = false;
     std::unique_ptr<HandWorker> hand_worker;   // STRATA_HANDOFF_PIPE: the next stage's chunks' thread (lazily)
     // C-4: the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
@@ -5127,6 +5130,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool forced_single = force_single_, forced_planned = force_planned_;
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+    if (strata::mgpu::cuda_peer::policy() == strata::mgpu::cuda_peer::Policy::verified &&
+        m.hand_pieces == 0 && next_ != nullptr && next_->impl_ != nullptr &&
+        next_->impl_->device != m.device && m.p2p_next_device != next_->impl_->device) {
+        m.p2p_next_device = next_->impl_->device;
+        m.p2p_next_verified = strata::mgpu::cuda_peer::enable_verified_pair(m.device, m.p2p_next_device, "strata prefill split");
+    }
+#endif
     // the stall report asks this stream (the one the waits below block on) whether its work is done (#5718 follow-up)
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
     const core::ModelGeometry& g = *m.g;
@@ -10486,7 +10497,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             float* h = m.hand[hand_buf_];
             const int hp = m.hand_pieces;
             bool p2p_stage = false;
-            if (hp == 0 && detail::mmq_tier_sort_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
+            bool shared_peer_policy = false;
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+            const auto peer_policy = strata::mgpu::cuda_peer::policy();
+            shared_peer_policy = peer_policy != strata::mgpu::cuda_peer::Policy::legacy;
+            if (peer_policy == strata::mgpu::cuda_peer::Policy::verified && hp == 0 && next_->impl_ != nullptr &&
+                next_->impl_->device != m.device && next_->impl_->R != nullptr && T <= next_->impl_->T) {
+                p2p_stage = m.p2p_next_device == next_->impl_->device && m.p2p_next_verified;
+            }
+#endif
+            if (!shared_peer_policy && hp == 0 && detail::mmq_tier_sort_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
                 next_->impl_->R != nullptr && T <= next_->impl_->T) {
                 int can01 = 0, can10 = 0;
                 if (cudaDeviceCanAccessPeer(&can01, m.device, next_->impl_->device) == cudaSuccess &&

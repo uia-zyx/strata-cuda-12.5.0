@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include "strata/mgpu/cuda_p2p.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -26,6 +27,9 @@ enum class GpuMode : int {
 struct PeerGpu {
     int device = -1;
     bool p2p_enabled = false;
+    bool explicit_stage = false;    // shared policy declined direct CUDA
+    void* stage = nullptr;          // lazy, one expert; reused only after completion
+    cudaStream_t stage_stream = nullptr;
     void* pool = nullptr;
     std::size_t capacity_bytes = 0;
     std::size_t slot_bytes = 0;
@@ -75,8 +79,15 @@ public:
                 continue;
             }
             bool p2p = false;
+            bool shared_peer_policy = false;
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+            const auto peer_policy = strata::mgpu::cuda_peer::policy();
+            shared_peer_policy = peer_policy != strata::mgpu::cuda_peer::Policy::legacy;
+            if (peer_policy == strata::mgpu::cuda_peer::Policy::verified)
+                p2p = strata::mgpu::cuda_peer::enable_verified_pair(primary_dev, dev, "hy4 expert cache");
+#endif
             int can_access = 0;
-            if (cudaDeviceCanAccessPeer(&can_access, primary_dev, dev) == cudaSuccess && can_access) {
+            if (!shared_peer_policy && cudaDeviceCanAccessPeer(&can_access, primary_dev, dev) == cudaSuccess && can_access) {
                 cudaSetDevice(primary_dev);
                 const cudaError_t pe = cudaDeviceEnablePeerAccess(dev, 0);
                 if (pe == cudaSuccess || pe == cudaErrorPeerAccessAlreadyEnabled) {
@@ -89,6 +100,7 @@ public:
             PeerGpu pg;
             pg.device = dev;
             pg.p2p_enabled = p2p;
+            pg.explicit_stage = shared_peer_policy && !p2p;
             pg.pool = ptr;
             pg.capacity_bytes = alloc_bytes;
             pg.slot_bytes = slot_bytes;
@@ -114,6 +126,8 @@ public:
         for (auto& pg : peers_) {
             if (pg.pool && pg.device >= 0) {
                 cudaSetDevice(pg.device);
+                if (pg.stage_stream) { cudaStreamSynchronize(pg.stage_stream); cudaStreamDestroy(pg.stage_stream); }
+                if (pg.stage) cudaFreeHost(pg.stage);
                 cudaFree(pg.pool);
                 pg.pool = nullptr;
             }
@@ -142,7 +156,10 @@ public:
         PeerGpu& pg = peers_[(std::size_t) pi];
         pg.used[(std::size_t) slot] = 1;
         const void* src = static_cast<const uint8_t*>(pg.pool) + (std::size_t) slot * pg.slot_bytes;
-        const cudaError_t e = cudaMemcpyPeerAsync(dst_primary, primary_, src, pg.device, bytes, stream);
+        if (bytes > pg.slot_bytes) return false;
+        const cudaError_t e = pg.explicit_stage
+            ? staged_copy(pg, dst_primary, src, bytes, stream, false)
+            : cudaMemcpyPeerAsync(dst_primary, primary_, src, pg.device, bytes, stream);
         if (e != cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -172,7 +189,9 @@ public:
             if (old >= 0) index_.erase(old);
         }
         void* dst = static_cast<uint8_t*>(pg.pool) + (std::size_t) slot * pg.slot_bytes;
-        const cudaError_t e = cudaMemcpyPeerAsync(dst, pg.device, src_primary, primary_, bytes, stream);
+        const cudaError_t e = pg.explicit_stage
+            ? staged_copy(pg, dst, src_primary, bytes, stream, true)
+            : cudaMemcpyPeerAsync(dst, pg.device, src_primary, primary_, bytes, stream);
         if (e != cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -188,6 +207,37 @@ public:
     uint64_t stores() const { return stores_; }
 
 private:
+    // The passed stream belongs to the primary. Keep its ordering and the
+    // staging buffer alive across both copies. Only this compatibility path
+    // waits on the host; a verified link retains the original async peer DMA.
+    cudaError_t staged_copy(PeerGpu& pg, void* dst, const void* src, size_t n,
+                            cudaStream_t stream, bool to_peer) {
+        int saved = primary_;
+        cudaError_t e = cudaGetDevice(&saved);
+        if (e != cudaSuccess) return e;
+        auto restore = [&]() {
+            const cudaError_t r = cudaSetDevice(saved);
+            return e == cudaSuccess ? r : e;
+        };
+        if ((e = cudaSetDevice(pg.device)) != cudaSuccess) return restore();
+        if (!pg.stage && (e = cudaHostAlloc(&pg.stage, pg.slot_bytes, cudaHostAllocPortable)) != cudaSuccess)
+            return restore();
+        if (!pg.stage_stream && (e = cudaStreamCreateWithFlags(&pg.stage_stream, cudaStreamNonBlocking)) != cudaSuccess)
+            return restore();
+        if ((e = cudaSetDevice(primary_)) != cudaSuccess) return restore();
+        if ((e = cudaStreamSynchronize(stream)) != cudaSuccess) return restore();
+        const int from = to_peer ? primary_ : pg.device;
+        const int to = to_peer ? pg.device : primary_;
+        const cudaStream_t in = to_peer ? stream : pg.stage_stream;
+        const cudaStream_t out = to_peer ? pg.stage_stream : stream;
+        if ((e = cudaSetDevice(from)) != cudaSuccess ||
+            (e = cudaMemcpyAsync(pg.stage, src, n, cudaMemcpyDeviceToHost, in)) != cudaSuccess ||
+            (e = cudaStreamSynchronize(in)) != cudaSuccess ||
+            (e = cudaSetDevice(to)) != cudaSuccess ||
+            (e = cudaMemcpyAsync(dst, pg.stage, n, cudaMemcpyHostToDevice, out)) != cudaSuccess ||
+            (e = cudaStreamSynchronize(out)) != cudaSuccess) return restore();
+        return restore();
+    }
     int primary_ = 0;
     std::size_t slot_bytes_ = 0;
     std::vector<PeerGpu> peers_;
