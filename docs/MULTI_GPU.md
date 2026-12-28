@@ -239,6 +239,20 @@ The other way to use two cards is two models, one per card, each answering on it
 models** on the Models page. The card list then says which card a loaded model uses ("In use by ..."), starts that card as Off
 for the next model, and explains a failed start on a card that is taken. Two models at once on two makes is not supported.
 
+**Replica throughput (source app, opt-in per request):** if a model fits by itself on each A40, turn on
+**Run multiple models**, then load the exact same model tag twice, with one distinct single GPU selected for each load.
+Use the same architecture, engine version, context and vision settings for both copies. When both are ready, GET
+`/v1/models` adds a `<model-tag>--pool` ID with `meta.pool: true`, the member IDs and GPUs. Send this ID to
+`/v1/chat/completions` to route each independent request to the engine with the fewest outstanding requests per configured
+parallel slot. The existing individual IDs still address a particular engine; responses identify the actual member.
+No model is loaded automatically and no weights or KV caches are shared. Use exact IDs for session-affine traffic,
+Responses API, Anthropic Messages or server-side MCP. A pool with fewer than two eligible ready replicas disappears and
+requests to it fail rather than silently selecting a different model. This trades more VRAM for request-level
+parallelism, without inter-GPU weight or activation transfers. It does not accelerate a single request.
+
+Compare the replica pool to the layer split and one-card baseline with
+`python tools/docker/benchmark_cuda125.py --model "<model-tag>--pool" --concurrency 1,2,4,8 --repeat 2`.
+
 **Measured on:** a PC with two of four Radeon AI PRO R9700 cards, Linux, AMD build, Q2_0 on one card and IQ3_XXS on the other.
 Both loaded (33 s and 59 s with the files cached, 114 s the first time) and answered chats at about 60 tokens/s each. Unloading
 one left the other answering. The same app code drives NVIDIA cards, but two models on two NVIDIA cards were not run.

@@ -156,6 +156,10 @@ export function v1OriginRefused(req, via = 'app') {
   return !(Array.isArray(trusted) && trusted.includes(`${url.protocol}//${url.host}`));
 }
 
+export function inFlightForInstance(id) {
+  return requests.reduce((n, r) => n + (r.instanceId === id && (r.state === 'queued' || r.state === 'generating') ? 1 : 0), 0);
+}
+
 export function open({ client, endpoint, tokensIn = null, model, instanceId, gpuIds, cancel }) {
   const entry = {
     id: uid('req'),

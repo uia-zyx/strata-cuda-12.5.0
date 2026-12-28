@@ -2,6 +2,7 @@
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { Readable } from 'node:stream';
+import { replicaPools, pickReplica } from './native-models.mjs';
 import { cancelOnAbort } from './stream-abort.mjs';
 import { looksLikeStrataModelId, sameModelName, notLoadedMessage } from './model-ids.mjs';
 /** FIX-APP A4: more than one model is loaded and the request named none of them: say which names work (the same IDs /v1/models lists). The engine's own sentence stays when there is nothing to list. */
@@ -26,7 +27,19 @@ export async function nativeGateway({req,res,path,body,control,serving,fetcher=e
   /* #6778 / #6621: but a name that is one of Strata's own catalog ids (another size, "iq3_s" while "iq2_xs" is loaded) is a request for THAT model: the loaded one does not answer it, the error says what is loaded
      (the same rule as `strata serve`, model-ids.mjs). A placeholder from another app still gets the loaded model. */
   const notFound=e.message==='Choose a loaded model ID.'||e.message.startsWith('This alias matches');
-  if(body.model&&notFound&&looksLikeStrataModelId(body.model)){
+  // A pool name is an explicit opt-in, not a foreign name that can fall back
+  // to an unrelated loaded model. Exact model IDs/aliases still resolve first.
+  if(e.message==='Choose a loaded model ID.'&&typeof body.model==='string'&&body.model.endsWith('--pool')){
+   const ready=control.readyInstances?.()??[];
+   const members=replicaPools(ready).get(body.model);
+   if(members&&path==='/v1/chat/completions'&&body.strata_mcp!==true){
+    instance=pickReplica(members,id=>serving.inFlightForInstance(id));
+   }else{
+    const message=members?'Replica pools support stateless Chat Completions without server-side MCP tools. Use an exact model ID for other requests.':'Replica pool is not available. Load the same model on separate GPUs, or use an exact loaded model ID.';
+    res.writeHead(members?400:404,{'content-type':'application/json'});res.end(JSON.stringify({error:{message,type:'invalid_request_error',param:'model',code:members?null:'model_not_found'}}));return;
+   }
+  }
+  if(!instance&&body.model&&notFound&&looksLikeStrataModelId(body.model)){
    let ready=[];try{ready=(control.readyInstances?.()??control.state?.().instances?.filter(i=>i.status==='ready')??[]);}catch{ready=[];}
    const same=ready.find(i=>[i.apiModelId,...(i.aliases??[])].some(n=>sameModelName(body.model,n)));
    if(same){try{instance=control.resolveInstance(same.id);}catch{}}
