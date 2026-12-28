@@ -43,6 +43,7 @@
 #include "strata/spec/ubtree.hpp"
 
 #include <cuda_runtime.h>
+#include "strata/mgpu/tap_transfer.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -1021,6 +1022,10 @@ private:
     int tap_fwd_dev_ = -1;
     int tap_fwd_rows_ = 0;                        ///< rows already forwarded eagerly for the current window
     void forward_stage_taps(int rows, bool wait_cs);
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+    strata::mgpu::TapPeerRoutes tap_peer_routes_;
+    strata::mgpu::TapStageTransfer tap_stage_transfer_;
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     cudaEvent_t taps_ready_ev_ = nullptr;         ///< STRATA_DF2_OVERLAP_CTX=1: external event recorded after taps, before lm_head
     std::function<void(int T, int64_t pos0)> taps_launch_cb_;

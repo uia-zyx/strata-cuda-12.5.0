@@ -1,0 +1,52 @@
+name: CUDA 12.5 PCIe tap validation
+# Narrow candidate-only check, no releases, packages or physical-GPU claims.
+on:
+  push:
+    branches: [validation/pcie-tap-20261228]
+    paths:
+      - engine/**
+      - .github/workflows/cuda125-pcie-validation.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container: nvidia/cuda:12.5.0-devel-ubuntu22.04
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates build-essential python3-venv python3-pip ccache
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned CMake and Ninja
+        run: |
+          python3 -m venv /tmp/strata-build
+          /tmp/strata-build/bin/pip install -r terminal/requirements-build.txt
+          nvcc --version | grep 'release 12.5,'
+      - name: Build and link the common Qwen engine for A40
+        run: |
+          /tmp/strata-build/bin/cmake -S engine --preset cuda-compile -B build-cuda \
+            -DCMAKE_CUDA_ARCHITECTURES=86-real \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          /tmp/strata-build/bin/cmake --build build-cuda --target strata -j 4
+      - name: Compile real CUDA runtime transfer test
+        run: |
+          g++ -std=c++17 -O2 -pthread -Iengine/include -I/usr/local/cuda/include \
+            engine/tests/mgpu/tap_transfer_gpu_test.cpp -L/usr/local/cuda/lib64 -Wl,-rpath,/usr/local/cuda/lib64 -lcudart -o tap_transfer_gpu_test
+          code=0
+          ./tap_transfer_gpu_test || code=$?
+          if [ "$code" = 77 ]; then echo "Physical dual GPU unavailable; compile only"; else exit "$code"; fi
+      - name: Deferred CPU mock and Hy4 regression
+        run: |
+          for test in tap_transfer_test cuda_p2p_test; do
+            g++ -std=c++17 -O2 -pthread -Iengine/tests/mgpu/cuda_p2p_mock -Iengine/include \
+              engine/tests/mgpu/$test.cpp -o "$test"
+            ./"$test"
+          done
+          g++ -std=c++17 -O2 -pthread -Iengine/tests/mgpu/cuda_p2p_mock -Iengine/include -Iengine/src/hy4flash_gguf \
+            engine/tests/hy4flash_gguf/peer_expert_pool_test.cpp -o hy4_peer_expert_pool_test
+          ./hy4_peer_expert_pool_test
