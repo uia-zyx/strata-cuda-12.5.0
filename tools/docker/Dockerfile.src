@@ -45,6 +45,9 @@ ARG BUILD_LING32=1
 ARG BUILD_NEMOCHONK=1
 ARG BUILD_GLIMMER=1
 ARG BUILD_DSV41=1
+# PCIe-friendly all-card split is built specifically for the A40 sm_86 pair.
+ARG BUILD_SPLIT=1
+ARG SPLIT_ARCH=86
 ARG ENGINE_VERSION=
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r terminal/requirements.txt -r terminal/requirements-build.txt
 # ggml comes from the vendored engine/third_party/strata-ggml; strata-vision is Strata's own reader (terminal/tools/vision/own): nothing is downloaded
@@ -57,9 +60,10 @@ RUN set -e; \
     nemo=OFF; [ "$BUILD_NEMOCHONK" = "1" ] && nemo=ON || true; \
     glimmer=OFF; [ "$BUILD_GLIMMER" = "1" ] && glimmer=ON || true; \
     dsv41=OFF; [ "$BUILD_DSV41" = "1" ] && dsv41=ON || true; \
+    split=OFF; [ "$BUILD_SPLIT" = "1" ] && split=ON || true; \
     ling=OFF; lingarch=""; if [ "$BUILD_LING32" = "1" ]; then ling=ON; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do if [ "$a" -ge 75 ]; then lingarch="$lingarch;${a}-real"; fi; done; lingarch="${lingarch#;};$last-virtual"; fi; \
     /venv/bin/cmake -G Ninja -S engine -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
-        -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_BUILD_HY4=$hy4 -DSTRATA_BUILD_INKLING=$ink -DSTRATA_BUILD_LING32=$ling -DSTRATA_BUILD_NEMOCHONK=$nemo -DSTRATA_BUILD_GLIMMER=$glimmer -DSTRATA_BUILD_DSV41=$dsv41 -DLING32_CUDA=$ling "-DLING32_CUDA_ARCH=${lingarch:-86}" \
+        -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_BUILD_HY4=$hy4 -DSTRATA_BUILD_INKLING=$ink -DSTRATA_BUILD_LING32=$ling -DSTRATA_BUILD_NEMOCHONK=$nemo -DSTRATA_BUILD_GLIMMER=$glimmer -DSTRATA_BUILD_DSV41=$dsv41 -DSTRATA_BUILD_SPLIT=$split -DSTRATA_SPLIT_CARDS=2 "-DSTRATA_SPLIT_ARCH=$SPLIT_ARCH" -DLING32_CUDA=$ling "-DLING32_CUDA_ARCH=${lingarch:-86}" \
         -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_HY4_FLASH=ON \
         -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' \
         "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
@@ -70,6 +74,7 @@ RUN set -e; \
     [ "$BUILD_NEMOCHONK" = "1" ] && targets="$targets strata-nemochonk" || true; \
     [ "$BUILD_GLIMMER" = "1" ] && targets="$targets strata-glimmer" || true; \
     [ "$BUILD_DSV41" = "1" ] && targets="$targets strata-dsv41" || true; \
+    [ "$BUILD_SPLIT" = "1" ] && targets="$targets strata-split-2" || true; \
     /venv/bin/cmake --build build --target $targets -j "$(nproc)"; \
     if [ "$BUILD_VISION" = "1" ]; then \
       /venv/bin/cmake -G Ninja -S terminal/tools/vision -B build-vision -DCMAKE_BUILD_TYPE=Release \
@@ -81,6 +86,10 @@ RUN set -e; \
     cp build/strata /stage/; \
     [ -f build/libstrata_kq.so ] && cp build/libstrata_kq.so /stage/ || true; \
     [ -f build-vision/bin/strata-vision ] && cp build-vision/bin/strata-vision /stage/ || true; \
+    if [ "$BUILD_SPLIT" = "1" ]; then \
+      test -f build/src/split/strata-split-2 || { echo "strata-split-2 missing"; exit 1; }; \
+      cp build/src/split/strata-split-2 /stage/strata-split-2-sm"$SPLIT_ARCH"; \
+    fi; \
     ver="${ENGINE_VERSION:-$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' engine/CMakeLists.txt | head -1)}"; \
     cudafull=$(nvcc --version | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1); cudamajor=${cudafull%%.*}; \
     if [ "$cudafull" != "12.5" ]; then echo "Expected CUDA 12.5.0 toolkit, got $cudafull"; exit 1; fi; \
@@ -88,10 +97,11 @@ RUN set -e; \
     vision_archs=""; [ -f /stage/strata-vision ] && vision_archs=", \"vision_archs\": \"$CUDA_ARCHITECTURES\""; \
     echo "{\"version\": \"$ver\", \"source\": \"docker build\", \"archs\": \"$CUDA_ARCHITECTURES\", \"cuda\": \"$cudafull\", \"portable\": true${vision_archs}}" > /stage/BUILD.json; \
     python3 tools/packaging/collect_libs.py --binary build/strata --search /usr/local/cuda/lib64 --out /stage --also 'libcublasLt.so*'; \
+    if [ "$BUILD_SPLIT" = "1" ]; then python3 tools/packaging/collect_libs.py --binary build/src/split/strata-split-2 --search /usr/local/cuda/lib64 --out /stage --also 'libcublasLt.so*'; fi; \
     archs=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do archs="$archs --arch sm_$a"; done; \
     last=$(echo "$CUDA_ARCHITECTURES" | tr ';,' '  ' | awk '{print $NF}'); \
     python3 tools/packaging/package_engine.py --src /stage --backend cuda --version "$ver" --out /engine $archs --arch "compute_$last" \
-        --min-driver nvidia=$mindriver --variant cuda125 --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'libstrata_kq*' \
+        --min-driver nvidia=$mindriver --variant cuda125 --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'libstrata_kq*' --include 'strata-split-*' \
         --include strata-vision --include 'licenses/*'; \
     if [ "$BUILD_HY4" = "1" ]; then \
       hy4_bin=""; \
