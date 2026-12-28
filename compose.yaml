@@ -18,6 +18,8 @@ services:
         BUILD_NEMOCHONK: "${BUILD_NEMOCHONK:-1}"
         BUILD_GLIMMER: "${BUILD_GLIMMER:-1}"
         BUILD_DSV41: "${BUILD_DSV41:-1}"
+        BUILD_SPLIT: "${BUILD_SPLIT:-1}"
+        SPLIT_ARCH: "${SPLIT_ARCH:-86}"
         STRATA_COMMIT: "${STRATA_COMMIT:-c66664a83f895a9604ce9a1c374c310858c9a6f8}"
     image: ${STRATA_IMAGE:-strata:cuda12.5.0-a40}
     restart: unless-stopped
@@ -43,6 +45,7 @@ services:
       STRATA_HOME: /data/host
       STRATA_DOCUMENTS_DIR: /data/home/Documents
       STRATA_WORKSPACE: /data/workspace
+      STRATA_SPLIT_ENGINE: "${STRATA_SPLIT_ENGINE:-auto}"
       CUDA_MODULE_LOADING: LAZY
       CUDA_CACHE_PATH: /data/cuda-cache
       CUDA_CACHE_MAXSIZE: "2147483648"
