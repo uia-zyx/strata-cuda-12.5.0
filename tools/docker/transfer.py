@@ -47,7 +47,7 @@ def ensure_stopped(volume):
 def export_bundle(folder, image, volume):
     folder = folder.resolve()
     folder.mkdir(parents=True, exist_ok=True)
-    for name in ("image.tar", "data.tar.gz", "manifest.json", "compose.release.yaml", ".env"):
+    for name in ("image.tar", "data.tar.gz", "manifest.json", "compose.release.yaml", "transfer.py", ".env"):
         if (folder / name).exists():
             raise RuntimeError("Refusing to overwrite " + str(folder / name))
     output("image", "inspect", image, "--format", "{{.Id}}")
@@ -67,6 +67,7 @@ def export_bundle(folder, image, volume):
     }
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     shutil.copyfile(str(ROOT / "compose.release.yaml"), str(folder / "compose.release.yaml"))
+    shutil.copyfile(str(ROOT / "tools/docker/transfer.py"), str(folder / "transfer.py"))
     (folder / ".env").write_text(
         "STRATA_IMAGE=" + image + "\nSTRATA_OFFLINE=1\n", encoding="utf-8")
     print("Export complete:", folder)
