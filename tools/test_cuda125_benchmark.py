@@ -66,6 +66,69 @@ class BenchmarkTest(unittest.TestCase):
             server.server_close()
             thread.join(timeout=5)
 
+    def test_streaming_many_clients_ttft_telemetry_and_echo(self):
+        for concurrency in (1, 2, 4, 8, 16, 32):
+            barrier = threading.Barrier(concurrency, timeout=10)
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+                def do_GET(self):
+                    data = json.dumps({"live": {"queued": 3, "waiting": 2, "parallel": 8,
+                        "slots": [{"state": "decoding"}, {"state": "idle"}]},
+                        "hardware": {"gpus": [{"index": 0, "mem_used": 20 << 20},
+                                                 {"index": 1, "mem_used": 30 << 20}]}}).encode()
+                    self.send_response(200); self.send_header("Content-Length", str(len(data)))
+                    self.end_headers(); self.wfile.write(data)
+                def do_POST(self):
+                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    barrier.wait()
+                    assert body["stream_options"] == {"include_usage": True}
+                    answer = body["messages"][0]["content"].rsplit(": ", 1)[1]
+                    self.send_response(200); self.send_header("Content-Type","text/event-stream")
+                    self.end_headers()
+                    items = [{"choices":[{"delta":{"role":"assistant"}}]},
+                             {"choices":[{"delta":{"reasoning_content":"think"}}]},
+                             {"choices":[{"delta":{"content":answer}}]},
+                             {"choices":[{"delta":{},"finish_reason":"stop"}]},
+                             {"choices":[],"usage":{"completion_tokens":9,"prompt_tokens":4}}]
+                    self.wfile.write(b": keep-alive\n\n")
+                    for item in items:
+                        self.wfile.write(b"data: "+json.dumps(item).encode()+b"\n\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
+            class Server(ThreadingHTTPServer):
+                request_queue_size = 128
+            server = Server(("127.0.0.1", 0), Handler)
+            t = threading.Thread(target=server.serve_forever, daemon=True); t.start()
+            try:
+                result = bench.run_batch(f"http://127.0.0.1:{server.server_port}", "example", "",
+                                         concurrency, 32, 12, "fixture", stream=True, telemetry=True, echo=True)
+                self.assertEqual(result["succeeded"], concurrency)
+                self.assertEqual(result["echo_exact"], concurrency)
+                self.assertEqual(result["completion_tokens"], concurrency * 9)
+                self.assertIsNotNone(result["p95_ttft_s"])
+                self.assertGreaterEqual(result["p95_first_answer_s"], result["p95_ttft_s"])
+                self.assertEqual(result["telemetry"]["peak_gpu_used_mib"], {"0":20.0,"1":30.0})
+                self.assertEqual(result["telemetry"]["peak_parallel"], 8)
+            finally:
+                server.shutdown(); server.server_close(); t.join(timeout=5)
+
+    def test_explicit_oom_and_truncated_stream_are_not_success(self):
+        for payload, expected in ((b'data: {"error":{"message":"CUDA out of memory"}}\n\n', "explicit_oom"),
+                                  (b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n', "incomplete_stream")):
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *args): pass
+                def do_POST(self):
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                    self.send_response(200); self.end_headers(); self.wfile.write(payload)
+            server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+            t=threading.Thread(target=server.serve_forever,daemon=True);t.start()
+            try:
+                result=bench.one_request(f"http://127.0.0.1:{server.server_port}","model","",32,5,"test",True)
+                self.assertFalse(result["ok"]); self.assertEqual(result["error"],expected)
+            finally:
+                server.shutdown();server.server_close();t.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1044,6 +1044,11 @@ Verifier::~Verifier() {
     if (qcnt_) cudaFree(qcnt_);
     if (d_spec_) cudaFree(d_spec_);
     if (tap_file_) std::fclose(tap_file_);
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+    // The pinned stage is read asynchronously by the drafter's stream.
+    (void)tap_stage_transfer_.reset();
+#endif
+    if (tap_cs_) cudaStreamSynchronize(tap_cs_);
 #if !defined(STRATA_GPU_METAL)   // (on Metal tap_dev_ is the window's unified-memory buffer, not an allocation of this object)
     if (tap_dev_) cudaFree(tap_dev_);
 #endif
@@ -1177,13 +1182,22 @@ void Verifier::set_split_tap_forward(float* landing, int landing_device) {
     tap_fwd_landing_ = landing;
     tap_fwd_dev_ = landing_device;
     tap_fwd_rows_ = 0;
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+    if (landing && device_ != landing_device)
+        (void)tap_peer_routes_.direct(device_, landing_device); // setup, not each token
+#endif
     if (next_ != nullptr) next_->set_split_tap_forward(landing, landing_device);
 }
 
 void Verifier::forward_stage_taps(int rows, bool wait_cs) {
     tap_fwd_rows_ = 0;
     if (tap_fwd_landing_ == nullptr || !tap_on_ || tap_layers_.empty() || device_ == tap_fwd_dev_ || batch_rec_ || rows <= 0) return;
-    if (!strata::core::p2p_topology_safe(device_, tap_fwd_dev_)) return;   // defer to host-staged gather_taps under strict IOMMU / PHB
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+    if (!tap_peer_routes_.direct(device_, tap_fwd_dev_)) return;
+#else
+    if (!strata::core::p2p_topology_safe(device_, tap_fwd_dev_)) return;
+#endif
+    // Defer to host-staged gather_taps when a direct route is not allowed.
     const OnDevice on_stage(device_);
     if (tap_cs_ == nullptr &&
         (cudaStreamCreateWithFlags(&tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -1249,8 +1263,29 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
             int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
                                                       (int) v->lb_, (int) g_->n_layers);
             const int64_t nv = (int64_t) v->tap_layers_.size();
-            if (v->device_ != landing_device && !strata::core::p2p_topology_safe(v->device_, landing_device)) {
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+            const bool direct = v->tap_peer_routes_.direct(v->device_, landing_device);
+#else
+            const bool direct = v->device_ == landing_device || strata::core::p2p_topology_safe(v->device_, landing_device);
+#endif
+            if (!direct) {
                 const size_t row_bytes = (size_t) (nv * N) * 4;
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+                const float* src = v->tap_dev_ + (size_t) row0 * (size_t) (nv * N);
+                float* dst = landing + ((size_t) dst_row0 * (size_t) nt_all + (size_t) slot0) * (size_t) N;
+                cudaError_t transfer_error = cudaSuccess;
+                const auto transfer = v->tap_stage_transfer_.copy(v->device_, landing_device, src, dst,
+                    row_bytes, (size_t)rows, (size_t)nt_all * (size_t)N * 4,
+                    v->cs_, v->tap_cs_, wait_stream, transfer_error);
+                if (transfer == strata::mgpu::TapStageTransfer::Result::error) {
+                    err = std::string("verify: pinned tap gather: ") + cudaGetErrorString(transfer_error);
+                    return false;
+                }
+                if (transfer == strata::mgpu::TapStageTransfer::Result::queued) {
+                    if (v->le_ >= g_->n_layers) break;
+                    continue;
+                }
+#endif
                 std::vector<uint8_t> stage((size_t) rows * row_bytes);
                 for (int r = 0; r < rows; ++r) {
                     const float* src = v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N);

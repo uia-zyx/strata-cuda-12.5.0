@@ -1,0 +1,97 @@
+name: CUDA 12.5.0 PCIe product validation
+
+on:
+  push:
+    branches: [validation/pcie-product-20261228]
+    paths:
+      - engine/**
+      - tools/docker/**
+      - tools/test_cuda125_benchmark.py
+      - .github/workflows/cuda125-product-validation.yml
+permissions:
+  contents: read
+concurrency:
+  group: cuda125-pcie-product-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Native mocks and concurrent API fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          for test in tap_transfer_test cuda_p2p_test; do
+            g++ -std=c++17 -O2 -pthread -Iengine/tests/mgpu/cuda_p2p_mock -Iengine/include engine/tests/mgpu/$test.cpp -o /tmp/$test
+            /tmp/$test
+          done
+          g++ -std=c++17 -O2 -pthread -Iengine/tests/mgpu/cuda_p2p_mock -Iengine/include -Iengine/src/hy4flash_gguf engine/tests/hy4flash_gguf/peer_expert_pool_test.cpp -o /tmp/hy4_peer_expert_pool_test
+          /tmp/hy4_peer_expert_pool_test
+          python3 -m unittest discover -s tools -p test_cuda125_benchmark.py -v
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          docker system prune -af || true
+          df -h /
+      - name: Configure multiarch builder
+        uses: docker/setup-buildx-action@v3
+      - name: Build CUDA 12.5.0 from project sources
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: tools/docker/Dockerfile.src
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: strata:ci-cuda125
+          build-args: |
+            STRATA_COMMIT=${{ github.sha }}
+            CUDA_IMAGE=nvidia/cuda:12.5.0-devel-ubuntu22.04
+            CUDA_ARCHITECTURES=86;89
+            BUILD_HY4=1
+            BUILD_INKLING=1
+            BUILD_LING32=1
+            BUILD_NEMOCHONK=1
+            BUILD_GLIMMER=1
+            BUILD_DSV41=1
+            BUILD_SPLIT=1
+            SPLIT_ARCH=86
+            BUILD_VISION=1
+      - name: Verify toolkit, model-free UI and HTTP health
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/sh strata:ci-cuda125 -c 'test -f /opt/strata/terminal/strata.py && test -f /opt/strata/host/dist/index.html && test -x /usr/local/bin/node && node --version'
+          docker run -d --name strata-ui-smoke -p 127.0.0.1:18791:8791 \
+            -e NVIDIA_VISIBLE_DEVICES=void -e STRATA_OFFLINE=1 strata:ci-cuda125
+          trap 'docker logs strata-ui-smoke || true; docker rm -f strata-ui-smoke || true' EXIT
+          for i in $(seq 1 90); do
+            if curl -fsS --max-time 2 http://127.0.0.1:18791/api/health >/dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:18791/ | grep -q '<html'
+          curl -fsS http://127.0.0.1:18791/api/health
+          docker inspect strata:ci-cuda125 --format '{{.Id}}'
+          echo 'Model-free UI HTTP smoke passed. GPU inference NOT tested (runner has no A40).'
+      - name: Verify offline image-and-volume export/import
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/docker/transfer.py
+          docker volume create strata-cuda125_strata-data
+          docker run --rm --network none --entrypoint /bin/sh \
+            -v strata-cuda125_strata-data:/data strata:ci-cuda125 \
+            -c 'mkdir -p /data/Strata-data/models; printf offline-fixture > /data/Strata-data/models/transfer-check.txt'
+          python3 tools/docker/transfer.py export "$RUNNER_TEMP/strata-offline-test" --image strata:ci-cuda125
+          docker volume rm strata-cuda125_strata-data
+          python3 tools/docker/transfer.py import "$RUNNER_TEMP/strata-offline-test"
+          docker run --rm --network none --entrypoint /bin/sh \
+            -v strata-cuda125_strata-data:/data:ro strata:ci-cuda125 \
+            -c 'test "$(cat /data/Strata-data/models/transfer-check.txt)" = offline-fixture'
+          echo 'Offline round-trip verified without GPU or model weights.'
