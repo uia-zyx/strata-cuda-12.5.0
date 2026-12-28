@@ -4,7 +4,7 @@ name: Backend compile checks
 # exists for another backend (or an API a toolkit version dropped) fails here instead of on a user's machine.  Hardware runs are separate.
 #   CUDA 12.9 and 13.0   nvidia/cuda devel container   target strata (no MMQ, the default) (CMake preset cuda-compile)
 #   HIP (ROCm 7.2)       rocm/dev container            target strata                      (CMake preset hip-compile)
-#   SYCL (oneAPI 2026.1) ubuntu + Intel's apt repo     target strata of engine/sycl/             (the commands of tools/packaging/build_sycl_linux.sh)
+#   SYCL (oneAPI 2026.1) pinned Intel toolkit image   target strata of engine/sycl/             (the commands of tools/packaging/build_sycl_linux.sh)
 #   Metal                macOS runner                  target strata                      (engine/metal/; metal-build.yml keeps its own strata build)
 # ggml comes from the vendored engine/third_party/strata-ggml (frozen at llama.cpp's pin), the same tree the release builds use: nothing is downloaded.
 # Architectures are fewer than the release package's (compile time); the flags that decide which sources and defines are built are the release's.
@@ -123,31 +123,38 @@ jobs:
         run: ccache -s | head -8
 
   sycl:
-    # The engine needs oneAPI 2026.1 or newer (engine/sycl/include/dpct/util.hpp uses the entangle and chunked_partition extensions, which the
-    # 2025.3.2 compiler does not have: it stops at "no member named 'entangle'"; the intel/oneapi-basekit images end at 2025.3), so the
-    # compiler comes from Intel's apt repository at a pinned version.
+    # The engine needs oneAPI 2026.1 or newer (engine/sycl/include/dpct/util.hpp uses entangle and chunked_partition).
+    # Intel's live apt index failed its MergeList parser repeatedly. Use the official prebuilt toolkit (immutable amd64 digest)
+    # so CI keeps the same 2026.1 compiler and MKL and needs no live Intel package index or unsigned workaround.
     name: SYCL oneAPI 2026.1
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    container: ubuntu:24.04
+    container: intel/oneapi-toolkit:2026.1.1-devel-ubuntu24.04@sha256:eab49b58946ad8d7fbc4a044717a6603fcfb3a3f58c2689760baae18cdf15404
     steps:
-      - name: Tools and oneAPI 2026.1
+      - name: Verify pinned oneAPI and install Ubuntu build tools
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache wget gpg
-          wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" > /etc/apt/sources.list.d/oneAPI.list
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            intel-oneapi-compiler-dpcpp-cpp-2026.1=2026.1.1-325 intel-oneapi-mkl-devel-2026.1=2026.1.0-236
+          dpkg-query -W intel-oneapi-toolkit intel-oneapi-compiler-dpcpp-cpp-2026.1 intel-oneapi-mkl-devel-2026.1
+          test "$(dpkg-query -W -f='${Version}' intel-oneapi-toolkit)" = '2026.1.1-31'
+          dpkg-query -W -f='${Version}\n' intel-oneapi-compiler-dpcpp-cpp-2026.1 | grep -E '^2026\.1\.'
+          dpkg-query -W -f='${Version}\n' intel-oneapi-mkl-devel-2026.1 | grep -E '^2026\.1\.'
+          # Use the image's existing signed Ubuntu deb822 sources only. Toolchain
+          # files stay exactly as shipped in the pinned image.
+          mkdir -p /tmp/strata-ci-ubuntu-sources
+          grep -q '^Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' /etc/apt/sources.list.d/ubuntu.sources
+          cp /etc/apt/sources.list.d/ubuntu.sources /tmp/strata-ci-ubuntu-sources/
+          apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/tmp/strata-ci-ubuntu-sources \
+            -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
+          DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Etc::sourcelist=/dev/null \
+            -o Dir::Etc::sourceparts=/tmp/strata-ci-ubuntu-sources install -y --no-install-recommends --no-upgrade \
+            git ca-certificates cmake ninja-build ccache
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-sycl-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/sycl/**') }}
-          restore-keys: ccache-sycl-
+          key: ccache-sycl-2026.1.1-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/sycl/**') }}
+          restore-keys: ccache-sycl-2026.1.1-
       - name: Configure and build (the commands of tools/packaging/build_sycl_linux.sh)
         shell: bash
         run: |

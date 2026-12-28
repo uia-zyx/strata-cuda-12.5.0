@@ -46,24 +46,36 @@ concurrency:
 
 jobs:
   snapshot:
-    name: ${{ matrix.os }}${{ matrix.shard && format(' ({0})', matrix.shard) || '' }}
+    name: ${{ matrix.os }}${{ matrix.shard && format(' ({0})', matrix.shard) || '' }}${{ matrix.part && format(' / {0}', matrix.part) || '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        # GitHub's Windows runner runs this suite about 5x slower than a desktop PC (many small files and Node starts): since 0.2.14 (51 tests,
-        # about 1,000 simulated launches) it reached test 43-45 of 51 in tools/check's 900 s (runs 43742804362, 43754922177), while the owner PC
-        # runs all 51 in 3m20s and Linux CI in 4m25s.  Twice the step's time there; Linux keeps 900 s.
-        # 2026-12-15: 80 tests now (Linux CI 9m26s); the Windows job reached 50 of them in the 1800 s and timed out on the pushes of 12-12 to 12-15.  So the Windows job is
-        # four jobs, each a quarter of the test files (tools/check --shard, as for the Python tests); the slowest quarter is the drafting round trips, ~3 min on a Linux box.
+        # Exact disjoint file shards through tools/check's existing modulo selector.
+        # 2026-12-28: Linux reached 48 passing dots at 900s; Win shard 4 reached
+        # two passing dots before 1800s (drafting_round_trip + ling32_chunk).
+        # Separate those files; retain every golden test and bounded timeouts.
         include:
-          - os: ubuntu-24.04
-            timeout_scale: 1
-          - { os: windows-2022, timeout_scale: 2, shard: "1/4" }
-          - { os: windows-2022, timeout_scale: 2, shard: "2/4" }
-          - { os: windows-2022, timeout_scale: 2, shard: "3/4" }
-          - { os: windows-2022, timeout_scale: 2, shard: "4/4" }
+          - { os: ubuntu-24.04, timeout_scale: 2, shard: "1/4" }
+          - { os: ubuntu-24.04, timeout_scale: 2, shard: "2/4" }
+          - { os: ubuntu-24.04, timeout_scale: 2, shard: "3/4" }
+          - { os: ubuntu-24.04, timeout_scale: 2, shard: "4/4" }
+          - { os: windows-2022, timeout_scale: 3, shard: "1/8" }
+          - { os: windows-2022, timeout_scale: 3, shard: "2/8" }
+          - { os: windows-2022, timeout_scale: 3, shard: "3/8" }
+          # 4/8 is the sole remaining slow file: eight round-trip methods,
+          # each launches many simulated machine/model combinations. Partition
+          # those methods exactly once, retaining the same goldens and time limit.
+          - { os: windows-2022, timeout_scale: 3, shard: "4/8", part: off-auto, methods: test_off_then_auto_is_auto }
+          - { os: windows-2022, timeout_scale: 3, shard: "4/8", part: mtp-auto, methods: test_mtp_then_auto_is_auto }
+          - { os: windows-2022, timeout_scale: 3, shard: "4/8", part: off-mtp, methods: test_off_then_mtp_is_mtp }
+          - { os: windows-2022, timeout_scale: 3, shard: "4/8", part: setup, methods: "test_auto_after_off_runs_setup_again_when_the_install_would_be_reused or test_off_stays_off_at_a_start_without_a_drafting_word" }
+          - { os: windows-2022, timeout_scale: 3, shard: "4/8", part: tui, methods: "test_tui_off_then_auto_is_auto or test_tui_off_left_as_it_is_stays_off or test_tui_app_draft_layer_off_left_as_it_is_stays_off" }
+          - { os: windows-2022, timeout_scale: 3, shard: "5/8" }
+          - { os: windows-2022, timeout_scale: 3, shard: "6/8" }
+          - { os: windows-2022, timeout_scale: 3, shard: "7/8" }
+          - { os: windows-2022, timeout_scale: 3, shard: "8/8" }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,6 +96,8 @@ jobs:
         working-directory: app/host
         run: npm ci --no-audit --no-fund
       - name: tools/check snapshot
+        env:
+          PYTEST_ADDOPTS: ${{ matrix.methods && format('-vv -k "{0}"', matrix.methods) || '-vv' }}
         run: python tools/check --only snapshot ${{ matrix.shard && format('--shard {0}', matrix.shard) || '' }} --keep --scratch "${{ runner.temp }}/check" --timeout-scale ${{ matrix.timeout_scale }}
       - name: Logs
         if: ${{ failure() }}

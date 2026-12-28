@@ -207,6 +207,10 @@ class EngineReading(unittest.TestCase):
                     if m.start() - (txt.rfind("\n", 0, m.start()) + 1) > text.find("//") >= 0 or text.lstrip().startswith("//"):
                         continue
                     sites.setdefault(p.relative_to(self.metal).as_posix(), []).append(pat)
+        # The DeepSeek standalone engine uses the dense and MoE kernels too.
+        # It is not the Qwen engine whose pre-26 fallback this test covers.
+        standalone = sites.pop("src/dsv41/ds4_finish.cpp")
+        self.assertEqual(standalone, [r"dense_mm\.metal|moe_mm\.metal|qsa_prompt\.metal|q4m_mm\.metal"] * 3)
         self.assertEqual(sorted(sites), ["src/engine/prompt_chain.inc", "src/engine/window.cpp"], sites)
 
     def test_each_site_is_behind_its_guard(self):

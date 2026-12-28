@@ -169,12 +169,19 @@ def linux_intel_archs(root: str = "/sys/class/drm") -> list[str]:
 def route_here(kind: str, platform: str | None = None, model: str | None = None, family: str | None = None, adapters=None) -> bool:
     """Can the Intel Arc route of this model family (`kind`: "ling32", "inkling", "hy4", "qwen") run on this PC: Linux yes; Windows by the family's switch; a Mac never.  Never raises."""
     plat = platform or sys.platform
+    # The per-family release tables default to the *running* OS. An explicit
+    # platform is authoritative (including on a Mac with a mocked Intel probe).
+    if not (plat.startswith("linux") or plat.startswith("win")):
+        return False
     if kind == "nemochonk":                                        # on every platform: NemoChonk has no Intel Arc row in 0.2.35
         from strata_control import nemochonk_family
-        return nemochonk_family.backend_shipped("sycl")
+        return nemochonk_family.backend_shipped("sycl", platform=plat)
     if kind == "glimmer":
         from strata_control import glimmer_family
-        return glimmer_family.backend_shipped("sycl")
+        import platform as _platform
+        arm = _platform.machine().lower() in ("arm64", "aarch64")
+        host = "windows-x86_64" if plat.startswith("win") else ("linux-aarch64" if arm else "linux-x86_64")
+        return glimmer_family.backend_shipped("sycl", host)
     if kind == "dsv41":
         from strata_control import dsv41_family
         host = "windows-x86_64" if plat.startswith("win") else "macos-arm64" if plat == "darwin" else "linux-x86_64"

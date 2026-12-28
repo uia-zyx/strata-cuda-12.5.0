@@ -1,0 +1,27 @@
+name: CI residual diagnosis
+
+on:
+  push:
+    branches: [validation/ci-rebased-gateway-20261228]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-tui-resize:
+    name: Windows TUI resize direct diagnostic
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Python packages
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt
+      - name: Reproduce exact observed assertion with traceback
+        working-directory: terminal
+        run: python -m pytest -vv -x --tb=long -p no:cacheprovider tests/terminal/test_launch_tui_walk.py::Walk::test_resize_on_every_screen

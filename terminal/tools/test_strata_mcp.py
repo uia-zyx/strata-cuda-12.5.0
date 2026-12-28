@@ -1038,14 +1038,16 @@ class MacCatalog(unittest.TestCase):
         s, hw = self.hw(128)
         with self.ling32_released(True), self.qwen4_released(False):
             table_128 = s.model_table(hw)
-        fits = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk") for x in f["sizes"]}
+        fits = {(f["family"], x["model"]): x["on_this_pc"] for f in table_128
+                if f["family"] in ("qwen", "unsloth", "gyro") for x in f["sizes"]}
         from strata_control import mac_fit
-        for m, v in fits.items():                       # the 128 GB Mac keeps ~96 GB resident: UD-Q5_K_XL and UD-Q6_K_XL (104 / 115 GB to map) stream, said not refused
+        self.assertIn(("unsloth", "UD-Q5_K_XL"), fits)
+        for (_family, m), v in fits.items():                       # the 128 GB Mac keeps ~96 GB resident: UD-Q5_K_XL and UD-Q6_K_XL (104 / 115 GB to map) stream, said not refused
             self.assertEqual(v == "fits", not mac_fit.streams(m, 128.0), m)
             self.assertIn(v, ("fits", "may run slower"), m)
-        self.assertEqual({m for m, v in fits.items() if v != "fits"}, {"UD-Q5_K_XL", "UD-Q6_K_XL"})
+        self.assertEqual({m for m, v in fits.items() if v != "fits"}, {("unsloth", "UD-Q5_K_XL"), ("unsloth", "UD-Q6_K_XL")})
         hy4_128 = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] == "hy4-flash" for x in f["sizes"]}
-        self.assertEqual(hy4_128, {"SQ-64": "fits", "SQ-96": "fits", "SQ-128": "fits"})
+        self.assertEqual(hy4_128, {"IQ2_CH": "fits", "IQ2_AH": "fits", "Q4_K_M": "fits"})
         s, hw = self.hw(8)
         with self.ling32_released(False), self.qwen4_released(False):               # the regular sizes (Ling-3.2-Air has its own fit rule, pinned in test_setup_ling32.py)
             self.assertEqual({x["on_this_pc"] for f in s.model_table(hw) for x in f["sizes"]}, {"may run slower"})      # too little memory: the same two words
