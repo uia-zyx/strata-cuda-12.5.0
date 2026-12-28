@@ -38,7 +38,7 @@ LOCK = HERE / "models.lock.json"
 def make_pins(repo_root: Path) -> dict:
     sys.path.insert(0, str(repo_root / "terminal"))
     import setup  # noqa: E402 (terminal/setup.py: the pins the product trusts)
-    from strata_control import hy4_family as hy4, inkling_family as ink  # noqa: E402
+    from strata_control import hy4_family as hy4, hy4_gguf, inkling_family as ink  # noqa: E402
 
     out = {}
     rev = setup.HF_REVISIONS
@@ -80,12 +80,21 @@ def make_pins(repo_root: Path) -> dict:
     out["ink/mmproj-BF16"] = {"folder": "Inkling-2-Mini-mmproj-BF16", "files": [
         {"name": ink.MMPROJ_BF16_FILE, "bytes": ink.LEGACY_FILES[ink.MMPROJ_BF16_FILE][0], "sha256": ink.LEGACY_FILES[ink.MMPROJ_BF16_FILE][1],
          "url": "%s/%s" % (ink.hf_base(ink.UNSLOTH_REPO, ink.UNSLOTH_OLD_COMMIT), ink.MMPROJ_BF16_FILE)}]}
-    hsrc = json.loads((repo_root / "terminal" / "data" / "hy4-sources.json").read_text(encoding="utf-8"))["sources"][0]["base"]
+    # Historical grid cells still reference the verified Hy4.0 SQ-64 pack. Keep its
+    # archived URL here, not in the product download sources (Hy4.1 is GGUF-only).
+    hsrc = "https://huggingface.co/strata-engine/Hy4-Flash-Strata/resolve/main"
     for name in ("SQ-64",):
         fn = hy4.build_file(name)
         files = [fn, hy4.ENGRAM_FILE]
         out["hy4/" + name] = {"folder": "Hy4-Flash-" + name, "files": [
             {"name": f, "bytes": hy4.FILES[f][0], "sha256": hy4.FILES[f][1], "url": "%s/%s" % (hsrc, f)} for f in files]}
+    # Current Hy4.1 packs use the shipped, revision-pinned sources; no environment override.
+    shipped = repo_root / "terminal" / "data" / "hy4-sources.json"
+    for name in hy4_gguf.ORDER:
+        files = hy4_gguf.files_of(name, env={}, shipped=shipped)
+        out["hy4/" + name] = {"folder": "Hy4.1-Flash-" + name, "files": [
+            {"name": f, "bytes": hy4_gguf.size_of(f), "sha256": hy4_gguf.sha256_of(f),
+             "url": hy4_gguf.url_of(f, env={}, shipped=shipped)} for f in files]}
     # Other (bytes, sha256) pairs the product accepts for the same file name (Unsloth's 2026-11-23 re-upload: ALT_GGUF_FILES, +1,280 bytes each; the older
     # SQ-20 / Vision files; the pre-quantized drafter): a copy another lane already holds in either form passes `verify`. `fetch` always downloads the first pin.
     for spec in out.values():

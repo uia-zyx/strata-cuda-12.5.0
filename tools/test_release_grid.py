@@ -146,7 +146,7 @@ class CellList(unittest.TestCase):
 class Pins(unittest.TestCase):
     def test_lock_file_pins_every_file_with_size_and_sha256(self):
         lock = fm.load_lock()
-        for key in ("qwen/Q2_0", "qwen/UD-Q4_K_XL", "ink/SQ-10", "ink/SQ-20", "ink/UD-Q2_K_XL", "hy4/SQ-64"):
+        for key in ("qwen/Q2_0", "qwen/UD-Q4_K_XL", "ink/SQ-10", "ink/SQ-20", "ink/UD-Q2_K_XL", "hy4/SQ-64", "hy4/IQ2_CH", "hy4/IQ2_AH", "hy4/Q4_K_M"):
             self.assertIn(key, lock)
             for f in lock[key]["files"]:
                 self.assertEqual(len(f["sha256"]), 64, f["name"])
