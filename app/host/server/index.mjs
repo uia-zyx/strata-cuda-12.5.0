@@ -3082,7 +3082,12 @@ async function staticFile(req, res, path) {
   if (basename(file) === 'index.html') {
     // #7130: the page carries this launch's token (only for the host's own page) and may not be framed by another site (a click on a framed page).
     const html = readFileSync(file, 'utf8');
-    const body = Buffer.from(guard.mayHaveToken(req) ? guard.inject(html) : html, 'utf8');
+    // Docker opens the exact same desktop UI with the model library first.
+    // The host never requires a downloaded model to show this screen.
+    const landing = process.env.STRATA_DOCKER_UI === '1'
+      ? html.replace('</head>', '<script>if (!window.location.hash || window.location.hash === "#") window.location.hash = "#/models";</script></head>')
+      : html;
+    const body = Buffer.from(guard.mayHaveToken(req) ? guard.inject(landing) : landing, 'utf8');
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-length': body.length, 'x-frame-options': 'SAMEORIGIN', 'content-security-policy': "frame-ancestors 'self'" });
     res.end(req.method === 'HEAD' ? undefined : body);
     return;
