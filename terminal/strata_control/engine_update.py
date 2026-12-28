@@ -508,7 +508,8 @@ def _flow_control_handoff(ctx: "updater.Context", say: Callable[[str], None], em
                "--components-dir", str(ctx.components)]
         if feed or ctx.source:
             cmd += ["--feed", str(feed or ctx.source)]
-        env = handover._child_env(ctx.environ)
+        from strata_control.childenv import quiet_crash_env
+        env = quiet_crash_env(handover._child_env(ctx.environ))
         env[update_cmd.ENV_AFTER_CONTROL_UPDATE] = "1"
         try:
             done = subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace",

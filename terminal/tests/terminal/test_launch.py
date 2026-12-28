@@ -110,7 +110,7 @@ class CatalogRules(unittest.TestCase):
             self.assertIn(("qwen", "IQ3_XXS"), ids)
             models, families, contexts, source = cat.tables()
             self.assertEqual(source, "setup.py")                       # the same tables setup.py and the app read
-            own = cat.strata.own_families()                # #5869: Qwen3.6's sizes are its own table's (a size name can repeat across families)
+            own = cat.strata.own_families(cat.hardware()) # the same hardware as model_table (e.g. NVIDIA-only Hy4 GGUF rows)
             sizes = {(f["family"], s["model"]): s for f in cat.strata.model_table(cat.hardware()) for s in f["sizes"]}
             for r in rows:
                 want = sizes[(r.family, r.model)]["download_gb"] if r.family in own else models[r.model]["download_gb"]
@@ -145,20 +145,37 @@ class CatalogRules(unittest.TestCase):
               "gpus": [{"index": 0, "name": "Apple M4", "vendor": "apple", "vram_gb": 0.0, "unified_gb": 32.0, "usable": True}]}
         with Home():
             cat = catalog(hw)
-            rows = {r.model: r for r in cat.rows()}
+            rows = {(r.family, r.model): r for r in cat.rows()}
             from strata_control import qwen4_family
-            kq = set(qwen4_family.KQ_BUILDS) if qwen4_family.KQ_PUBLIC else set()          # ISTA-DASLab's kquants, once their repo is public (they run on a Mac too)
-            self.assertEqual(set(rows) - kq, {"Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "UD-IQ1_M",
-                                "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL",
-                                "SQ-64", "SQ-96", "SQ-128",
-                                "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_XXS-abliterated",
-                                "GSQ-RCO-Q4_K_S-abliterated", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S",
-                                "Compact", "Balanced", "Ultra", "UD-IQ4_XS", "UD-Q4_K_M"})   # 0.2.26: Qwen4-35B-A3B's tiers and its UD-IQ4_XS (released); UD-Q4_K_M (#7902) as UD-Q4_K_XL; Unsloth's sets + Hy4-Flash + Inkling-2-Mini's offered builds on Mac (UD-Q4_K_XL is both Qwen's Unsloth size and Inkling's); the other Inkling quants are not offered
-            self.assertLessEqual(kq, set(rows))
-            self.assertEqual([r.model for r in rows.values() if r.recommended], ["Q2_0"])
-            self.assertEqual((rows["Q2_0"].verdict, rows["Q2_0"].words), ("slower", "may run slower"))
-            self.assertEqual(rows["IQ3_S"].verdict, "slower")
-            self.assertGreater(rows["IQ3_S"].spill_gb, 10)
+            kq = set(qwen4_family.KQ_BUILDS) if qwen4_family.KQ_PUBLIC else set()
+            # These are family-specific current release rows. Quant names repeat
+            # across unrelated models (e.g. UD-Q4_K_XL), so a flat map is wrong.
+            expected = {
+                "qwen": {"Q2_0", "IQ3_XXS", "IQ3_S"},
+                "unsloth": {"UD-IQ1_M", "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL",
+                            "UD-IQ4_XS-v31", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL"},
+                "gyro": {"Gyro-S", "Gyro-M"},
+                "hy4-flash": {"IQ2_CH", "IQ2_AH", "Q4_K_M"},
+                "nemochonk": {"GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ2_XS",
+                              "GSQ-RCO-IQ2_XXS", "Ultra", "Compact", "CHiPS-Ultra", "CHiPS-Compact"},
+                "inkling-2-mini": {"SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S", "UD-Q4_K_XL"},
+                "ling-3.2-air": {"SQ-96"},
+                "qwen4-35b-a3b": {"Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS",
+                                   "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M",
+                                   "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS-abliterated",
+                                   "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S", "GSQ-RCO-Q4_K_S-abliterated"} | kq,
+                "glimmer": {"GSQ-RCO-IQ2_XS", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "NVFP4",
+                            "UD-Q4_K_XL", "UD-IQ4_XS", "UD-Q5_K_XL", "UD-Q6_K_XL", "Q8_0", "BF16", "INT4-Q4_K",
+                            "GSQ-RCO-CHiPS-IQ2_XS", "GSQ-RCO-CHiPS-IQ2_S", "GSQ-RCO-CHiPS-IQ3_XXS", "GSQ-RCO-CHiPS-IQ3_S",
+                            "CHiPS-NVFP4", "CHiPS-UD-Q4_K_XL", "CHiPS-UD-IQ4_XS", "CHiPS-UD-Q5_K_XL",
+                            "CHiPS-UD-Q6_K_XL", "CHiPS-Q8_0", "CHiPS-BF16"},
+                "deepseek41": {"GSQ-RCO-IQ1_S", "GSQ-RCO-IQ1_M", "GSQ-RCO-IQ2_XXS"},
+            }
+            self.assertEqual(set(rows), {(family, model) for family, models in expected.items() for model in models})
+            self.assertEqual([(r.family, r.model) for r in rows.values() if r.recommended], [("qwen", "Q2_0")])
+            self.assertEqual((rows[("qwen", "Q2_0")].verdict, rows[("qwen", "Q2_0")].words), ("slower", "may run slower"))
+            self.assertEqual(rows[("qwen", "IQ3_S")].verdict, "slower")
+            self.assertGreater(rows[("qwen", "IQ3_S")].spill_gb, 10)
             self.assertEqual(cat.max_context("qwen", "Q2_0", hw), 32768)
             self.assertEqual(cat.computer().line(), "Apple M4 · 32 GB unified memory · " + cat.computer().line().split(" · ")[-1])
             # no "0 GB" of video memory in the card part of the line (the free-disk figure after it may end in a zero: "60 GB free")

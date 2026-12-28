@@ -48,7 +48,17 @@ class TheTerminalMenu(unittest.TestCase):
 
     def test_the_v100_screenshot(self):
         rows = self.rows(HW_V100_31)
+        with Home():
+            catalog_rows = {(f["family"], x["model"]): x for f in catalog(HW_V100_31).strata.model_table(HW_V100_31) for x in f["sizes"]}
         for (family, model), r in rows.items():
+            if family in ("glimmer", "deepseek41"):
+                # Their own placement includes per-GPU resident dense weights,
+                # not just summed RAM + VRAM. Keep the same backend verdict in
+                # the Terminal menu, and verify large Glimmer BF16 is slower.
+                self.assertEqual((r.verdict, r.words), verdict(catalog_rows[(family, model)]["on_this_pc"]))
+                if family == "glimmer" and model == "BF16":
+                    self.assertEqual(r.words, "may run slower")
+                continue
             if family in ("hy4-flash", "nemochonk"):          # NemoChonk too: its own placement rule (nemochonk_fit.py): Ultra on a 32 GB card is "may run slower"
                 # Hy4-Flash uses its own rank-cut placement rule (strata_control/hy4_fit.py, pinned by test_hy4_fit.py), which reserves OS/Engram/KV room.
                 self.assertIn((r.verdict, r.words), ((FITS, "fits"), (SLOWER, "may run slower")), (family, model))

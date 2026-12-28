@@ -137,7 +137,15 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache wget gpg
           wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" > /etc/apt/sources.list.d/oneAPI.list
-          apt-get update
+          # A transient malformed Intel Packages index made apt's MergeList
+          # fail before the compiler was installed. Refresh only that mirror's
+          # list; keep signed metadata and exact versions, fail after 3 tries.
+          for attempt in 1 2 3; do
+            if apt-get -o Acquire::Retries=3 update; then break; fi
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            rm -f /var/lib/apt/lists/apt.repos.intel.com_oneapi_*
+            sleep $((attempt * 15))
+          done
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             intel-oneapi-compiler-dpcpp-cpp-2026.1=2026.1.1-325 intel-oneapi-mkl-devel-2026.1=2026.1.0-236
       - uses: actions/checkout@v4
