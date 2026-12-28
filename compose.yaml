@@ -18,7 +18,7 @@ services:
         BUILD_NEMOCHONK: "${BUILD_NEMOCHONK:-1}"
         BUILD_GLIMMER: "${BUILD_GLIMMER:-1}"
         BUILD_DSV41: "${BUILD_DSV41:-1}"
-        STRATA_COMMIT: "${STRATA_COMMIT:-local}"
+        STRATA_COMMIT: "${STRATA_COMMIT:-c66664a83f895a9604ce9a1c374c310858c9a6f8}"
     image: ${STRATA_IMAGE:-strata:cuda12.5.0-a40}
     restart: unless-stopped
     init: false
@@ -29,6 +29,7 @@ services:
       STRATA_BIND: "0.0.0.0"
       STRATA_REAL_ENGINE: "1"
       STRATA_OFFLINE: "${STRATA_OFFLINE:-0}"
+      STRATA_DOCKER_UI: "1"
       STRATA_NO_AUTO_UPDATE: "1"
       STRATA_NO_BUNDLED_ENGINE: "1"
       STRATA_PACKAGED: "1"
