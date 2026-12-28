@@ -1,0 +1,50 @@
+# Published image: no source build, works with an empty model library.
+# Copy this file from the GitHub Release; docker compose -f compose.release.yaml up -d
+name: strata-cuda125
+services:
+  strata:
+    image: ${STRATA_IMAGE:-ghcr.io/uia-zyx/strata-cuda-12.5.0:cuda12.5.0-a40}
+    pull_policy: missing
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${STRATA_UI_PORT:-8791}:8791"
+    environment:
+      STRATA_PORT: "8791"
+      STRATA_BIND: "0.0.0.0"
+      STRATA_DOCKER_UI: "1"
+      STRATA_REAL_ENGINE: "1"
+      STRATA_PACKAGED: "1"
+      STRATA_NO_AUTO_UPDATE: "1"
+      STRATA_NO_BUNDLED_ENGINE: "1"
+      STRATA_NO_ACQUIRE: "1"
+      STRATA_OFFLINE: "${STRATA_OFFLINE:-0}"
+      STRATA_CONTROL_DIR: /opt/strata/terminal
+      STRATA_COMPONENTS_DIR: /opt/strata/components
+      STRATA_INSTALL_DIR: /data/install
+      XDG_DATA_HOME: /data
+      XDG_STATE_HOME: /data/state
+      XDG_CONFIG_HOME: /data/config
+      HOME: /data/home
+      CUDA_MODULE_LOADING: LAZY
+      CUDA_CACHE_PATH: /data/cuda-cache
+      CUDA_CACHE_MAXSIZE: "2147483648"
+      CUDA_DEVICE_MAX_CONNECTIONS: "${CUDA_DEVICE_MAX_CONNECTIONS:-8}"
+      OMP_NUM_THREADS: "${OMP_NUM_THREADS:-8}"
+      NVIDIA_VISIBLE_DEVICES: "${NVIDIA_VISIBLE_DEVICES:-all}"
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    volumes:
+      - strata-data:/data
+    shm_size: 4gb
+    stop_grace_period: 2m
+    ulimits:
+      memlock: {soft: -1, hard: -1}
+      nofile: {soft: 65536, hard: 65536}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+volumes:
+  strata-data:
