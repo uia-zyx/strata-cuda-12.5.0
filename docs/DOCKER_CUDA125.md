@@ -160,6 +160,54 @@ not start. For RTX 4060, the image must have been built for sm_89 as well.
   authenticated reverse proxy and appropriate API-key handling.
   Do not simply expose an unprotected UI/LLM API.
 
+### Validate 8 or more simultaneous users on two A40 cards
+
+First inspect the actual PCIe topology (no NVLink is needed):
+
+```bash
+nvidia-smi topo -m
+nvidia-smi --query-gpu=index,name,driver_version,pci.bus_id,memory.total --format=csv
+```
+
+Do not override the topology/IOMMU safety gate to make a peer link appear
+available. `STRATA_CUDA_P2P=1` requests a verified direct link where supported;
+`STRATA_CUDA_P2P=0` selects the safe staged route where supported. Compare the
+two configurations only after requests have drained and the model has been
+reloaded; keep other settings equal. Two A40 cards are separate memory
+devices, not a single 96 GiB allocation.
+
+Choose one model, quantization, context and number of request slots in the
+Models UI. Start with 4 or 8 slots and verify the actual count in Monitor.
+More clients than active slots are queued; 32 connected clients is not a
+claim of 32 simultaneously decoding sessions. Context/KV cache per slot and
+draft weights must fit without sacrificing necessary VRAM headroom.
+For models that fit on one A40, compare two independent replicas against
+one split model; the former can avoid PCIe traffic. For a model that needs
+both cards, keep the split and let the measured topology choose transfer.
+
+With a model loaded on the Docker host's local gateway:
+
+```bash
+python3 tools/docker/benchmark_cuda125.py --url http://127.0.0.1:8791 \
+  --concurrency 1,2,4,8,16,32 --repeat 2 --max-tokens 128 --out load.json
+
+# Separate correctness check; this short workload is not a throughput score.
+python3 tools/docker/benchmark_cuda125.py --url http://127.0.0.1:8791 \
+  --model YOUR_LOADED_MODEL_ID --concurrency 1,2,4,8,16,32 \
+  --max-tokens 128 --echo-check --out echo.json
+```
+
+When several model IDs are listed, also use `--model` for the first command.
+If authentication is enabled, set `STRATA_BENCH_API_KEY` in your local
+environment, not in command history or the report. The benchmark changes
+no model settings and downloads no files. It reports actual server-supplied
+completion token counts, aggregate throughput, p95 request latency and TTFT,
+explicit OOM/stream errors, and sampled VRAM and queued/active counts when
+the server exposes them. The gateway may expose cached rather than live
+metrics; the report labels those, and absent values stay absent. Increase
+concurrency only after successful runs; a lower aggregate rate or worse
+tail latency means the active slot count or context should be reconsidered.
+
 ## CI, package and release
 
 Workflow `.github/workflows/cuda125-compose.yml` builds directly from the

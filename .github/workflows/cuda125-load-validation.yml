@@ -1,0 +1,48 @@
+name: CUDA 12.5 load benchmark validation
+# No models, no GPU, no downloads or publication. This proves HTTP accounting
+# through the production gateway, including a bounded eight-slot queue.
+on:
+  push:
+    branches: [main, validation/load-benchmark-gateway-product-20261228]
+    paths:
+      - tools/docker/benchmark_cuda125.py
+      - tools/docker/test_benchmark_gateway.mjs
+      - tools/test_cuda125_benchmark.py
+      - docs/DOCKER_CUDA125.md
+      - app/host/server/native-gateway.mjs
+      - app/host/server/native-models.mjs
+      - .github/workflows/cuda125-load-validation.yml
+  pull_request:
+    paths:
+      - tools/docker/benchmark_cuda125.py
+      - tools/docker/test_benchmark_gateway.mjs
+      - tools/test_cuda125_benchmark.py
+      - app/host/server/native-gateway.mjs
+      - app/host/server/native-models.mjs
+      - .github/workflows/cuda125-load-validation.yml
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Six Python benchmark tests
+        run: python -m unittest discover -s tools -p test_cuda125_benchmark.py -v
+      - name: Real native HTTP gateway and eight-active-slot fixture
+        env:
+          PYTHON: python
+        run: node tools/docker/test_benchmark_gateway.mjs

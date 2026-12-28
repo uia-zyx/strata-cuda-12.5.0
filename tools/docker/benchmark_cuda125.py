@@ -148,10 +148,23 @@ def _p95(values):
     return values[max(0, (95 * len(values) + 99) // 100 - 1)] if values else None
 
 
+def native_instance(url, key, instance_id, timeout=2.0):
+    """The desktop/Docker gateway uses its own cached engine metrics.
+    Do not access or combine another model's records or invent a missing slot.
+    """
+    state = api_request(url, "/api/native", key=key, timeout=timeout)
+    items = [i for i in state.get("instances", []) if isinstance(i, dict)
+             and i.get("id") == instance_id and i.get("status") == "ready"]
+    return items[0] if len(items) == 1 else None
+
+
 class LoadTelemetry:
     """Poll the authorized server's read-only metrics; keep only numeric load data."""
-    def __init__(self, url, key, interval=0.5):
+    def __init__(self, url, key, interval=0.5, native_id=None):
         self.url, self.key, self.interval = url, key, interval
+        self.native_id = native_id
+        self.source = "native_cached" if native_id else "engine_metrics"
+        self.last_time = None
         self.stop = threading.Event()
         self.samples = []
         self.thread = threading.Thread(target=self._sample, daemon=True)
@@ -162,7 +175,19 @@ class LoadTelemetry:
     def _sample(self):
         while not self.stop.is_set():
             try:
-                data = api_request(self.url, "/metrics", key=self.key, timeout=2.0)
+                if self.native_id:
+                    instance = native_instance(self.url, self.key, self.native_id)
+                    data = instance.get("metrics") if instance else None
+                else:
+                    data = api_request(self.url, "/metrics", key=self.key, timeout=2.0)
+                if not isinstance(data, dict):
+                    self.stop.wait(self.interval)
+                    continue
+                stamp = data.get("time")
+                if stamp is not None and stamp == self.last_time:
+                    self.stop.wait(self.interval)
+                    continue
+                self.last_time = stamp
                 live, hw = data.get("live") or {}, data.get("hardware") or {}
                 slots = live.get("slots")
                 cards = hw.get("gpus")
@@ -174,7 +199,8 @@ class LoadTelemetry:
                     item["gpu_used_mib"] = {str(c["index"]): round(c["mem_used"] / (1<<20), 1)
                                             for c in cards if isinstance(c, dict) and type(c.get("index")) is int
                                             and type(c.get("mem_used")) in (int, float)}
-                self.samples.append(item)
+                if item:
+                    self.samples.append(item)
             except (OSError, ValueError, AttributeError, HTTPError, URLError):
                 pass
             self.stop.wait(self.interval)
@@ -187,7 +213,8 @@ class LoadTelemetry:
         for x in samples:
             for card, value in x.get("gpu_used_mib", {}).items():
                 peak[card] = max(peak.get(card, 0), value)
-        return {"samples": len(samples), "peak_gpu_used_mib": peak or None,
+        return {"source": self.source if samples else None,
+                "samples": len(samples), "peak_gpu_used_mib": peak or None,
                 **{"peak_" + k: max((x[k] for x in samples if k in x), default=None)
                    for k in ("queued", "waiting", "running", "parallel", "slots_busy", "admitting")}}
 
@@ -211,8 +238,8 @@ def summarize(results, wall_s):
             "results": results}
 
 
-def run_batch(url, model, key, concurrency, max_tokens, timeout, run_id, *, stream=False, telemetry=False, echo=False):
-    monitor = LoadTelemetry(url, key) if telemetry else None
+def run_batch(url, model, key, concurrency, max_tokens, timeout, run_id, *, stream=False, telemetry=False, echo=False, native_id=None):
+    monitor = LoadTelemetry(url, key, native_id=native_id) if telemetry else None
     if monitor:
         monitor.start()
     start = time.perf_counter()
@@ -254,12 +281,20 @@ def main():
     key = os.environ.get("STRATA_BENCH_API_KEY", "")
     try:
         loaded = api_request(args.url, "/v1/models", key=key, timeout=args.timeout)
-        models = [m["id"] for m in loaded.get("data", []) if isinstance(m.get("id"), str)]
+        rows = [m for m in loaded.get("data", []) if isinstance(m, dict) and isinstance(m.get("id"), str)]
+        models = [m["id"] for m in rows]
+        canonical = [m["id"] for m in rows if not m.get("alias_of") and not (m.get("meta") or {}).get("pool")]
     except (OSError, ValueError, HTTPError, URLError) as exc:
         parser.exit(2, f"Could not list loaded models: {type(exc).__name__}\n")
-    model = args.model or (models[0] if len(models) == 1 else None)
+    model = args.model or (canonical[0] if len(canonical) == 1 else None)
     if not model or model not in models:
         parser.error("load a model first and select its id with --model; available: " + ", ".join(models))
+    row = next(m for m in rows if m["id"] == model)
+    native_id = (row.get("meta") or {}).get("instanceId")
+    # /api/native is specific to the Strata UI. Never query it by guessing at a
+    # foreign API; the /v1/models metadata identifies the exact loaded instance.
+    if not isinstance(native_id, str):
+        native_id = None
     warmup = one_request(args.url, model, key, min(args.max_tokens, 16), args.timeout, "warmup", not args.no_stream)
     if not warmup["ok"]:
         parser.exit(2, f"Warmup failed: {warmup['error']}\n")
@@ -267,15 +302,21 @@ def main():
     for level in levels:
         for attempt in range(args.repeat):
             result = run_batch(args.url, model, key, level, args.max_tokens, args.timeout, f"{level}-{attempt}",
-                               stream=not args.no_stream, telemetry=not args.no_telemetry, echo=args.echo_check)
+                               stream=not args.no_stream, telemetry=not args.no_telemetry, echo=args.echo_check, native_id=native_id)
             runs.append(result)
             tps = result["aggregate_completion_tps"]
             print(f"C={level} run={attempt + 1}: {result['succeeded']}/{level} OK, "
                   f"{tps:.2f} tok/s" if tps is not None else
                   f"C={level} run={attempt + 1}: {result['succeeded']}/{level} OK, tokens unavailable", flush=True)
     try:
-        status = api_request(args.url, "/v1/status", key=key, timeout=min(5, args.timeout))
-        capacity = {k: v for k,v in (status.get("concurrency") or {}).items() if k in ("serving","requested") and type(v) is int}
+        if native_id:
+            inst = native_instance(args.url, key, native_id, timeout=min(5,args.timeout)) or {}
+            live = (inst.get("metrics") or {}).get("live") or {}
+            capacity = {"requested": inst.get("parallel"), "serving": live.get("parallel")}
+            capacity = {k:v for k,v in capacity.items() if type(v) is int}
+        else:
+            status = api_request(args.url, "/v1/status", key=key, timeout=min(5, args.timeout))
+            capacity = {k: v for k,v in (status.get("concurrency") or {}).items() if k in ("serving","requested") and type(v) is int}
     except (OSError, ValueError, AttributeError, HTTPError, URLError):
         capacity = None
     report = {"model": model, "max_tokens": args.max_tokens, "stream": not args.no_stream,

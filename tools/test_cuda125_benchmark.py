@@ -113,6 +113,41 @@ class BenchmarkTest(unittest.TestCase):
             finally:
                 server.shutdown(); server.server_close(); t.join(timeout=5)
 
+    def test_native_gateway_telemetry_uses_only_selected_instance(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                if self.path != "/api/native":
+                    self.send_error(404); return
+                payload = {"instances":[
+                    {"id":"selected", "status":"ready","parallel":8,
+                     "metrics":{"time":1,"live":{"queued":4,"parallel":8,"running":8},
+                                "hardware":{"gpus":[{"index":0,"mem_used":20<<20},{"index":1,"mem_used":30<<20}]}}},
+                    {"id":"other","status":"ready","parallel":99,
+                     "metrics":{"time":1,"live":{"queued":99,"parallel":99},
+                                "hardware":{"gpus":[{"index":0,"mem_used":999<<20}]}}}]}
+                data=json.dumps(payload).encode()
+                self.send_response(200);self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
+        server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+        t=threading.Thread(target=server.serve_forever,daemon=True);t.start()
+        try:
+            url=f"http://127.0.0.1:{server.server_port}"
+            mon=bench.LoadTelemetry(url,"",interval=0.01,native_id="selected")
+            mon.start()
+            for _ in range(50):
+                if mon.samples:break
+                threading.Event().wait(0.01)
+            threading.Event().wait(0.05)
+            result=mon.finish()
+            self.assertEqual(result["source"],"native_cached")
+            self.assertEqual(result["samples"],1)  # cached duplicate timestamps are not new observations
+            self.assertEqual(result["peak_queued"],4)
+            self.assertEqual(result["peak_parallel"],8)
+            self.assertEqual(result["peak_gpu_used_mib"],{"0":20.0,"1":30.0})
+            self.assertIsNone(bench.native_instance(url,"","not-found"))
+        finally:
+            server.shutdown();server.server_close();t.join(timeout=5)
+
     def test_explicit_oom_and_truncated_stream_are_not_success(self):
         for payload, expected in ((b'data: {"error":{"message":"CUDA out of memory"}}\n\n', "explicit_oom"),
                                   (b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n', "incomplete_stream")):
