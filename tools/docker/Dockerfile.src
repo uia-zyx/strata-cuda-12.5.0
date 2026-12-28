@@ -7,11 +7,11 @@
 # This is not the ready-made image's Dockerfile, so it is named with -f; the build then reads its ignore list from
 # tools/docker/Dockerfile.src.dockerignore.
 #
-#   docker build -t strata:src --build-arg STRATA_COMMIT=$(git rev-parse HEAD) -f tools/docker/Dockerfile.src .   # RTX 20/30/40/50 (~25 min)
+#   docker build -t strata:src --build-arg STRATA_COMMIT=$(git rev-parse HEAD) -f tools/docker/Dockerfile.src .   # RTX 30/40; default sm_86 and sm_89
 #   docker build -t strata:src --build-arg STRATA_COMMIT=$(git rev-parse HEAD) -f tools/docker/Dockerfile.src --build-arg CUDA_ARCHITECTURES=86 .
-#              # one card only (faster); 86 = RTX 30, 89 = RTX 40, 120 = RTX 50
+#              # one card only (faster); 86 = A40/RTX 30, 89 = RTX 40; sm_120 requires a newer toolkit and is not supported here
 #   docker build -t strata:src-cuda12 --build-arg STRATA_COMMIT=$(git rev-parse HEAD) -f tools/docker/Dockerfile.src \
-#              --build-arg CUDA_IMAGE=nvidia/cuda:12.9.2-devel-ubuntu24.04 \
+#              --build-arg CUDA_IMAGE=nvidia/cuda:12.5.0-devel-ubuntu22.04 \
 #              --build-arg CUDA_ARCHITECTURES="60;61;70;75;80;86;89" .   # GTX 10 / P100 / V100 (driver 575+): the picture reader is built
 #              for the same architectures as the engine (checked on a Tesla P40 sm_61, a Tesla P100 sm_60 and a Tesla V100 sm_70);
 #              --build-arg BUILD_VISION=0 leaves it out
@@ -52,16 +52,14 @@ ARG ENGINE_VERSION=
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r terminal/requirements.txt -r terminal/requirements-build.txt
 # ggml comes from the vendored engine/third_party/strata-ggml; strata-vision is Strata's own reader (terminal/tools/vision/own): nothing is downloaded
 RUN set -e; \
-    real=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}; \
-    last=$(echo "$CUDA_ARCHITECTURES" | tr ';,' '  ' | awk '{print $NF}'); \
-    sm60=OFF; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do if [ "$a" -lt 75 ]; then sm60=ON; fi; done; \
+    . tools/docker/cuda_architectures.sh; \
     hy4=OFF; [ "$BUILD_HY4" = "1" ] && hy4=ON || true; \
     ink=OFF; [ "$BUILD_INKLING" = "1" ] && ink=ON || true; \
     nemo=OFF; [ "$BUILD_NEMOCHONK" = "1" ] && nemo=ON || true; \
     glimmer=OFF; [ "$BUILD_GLIMMER" = "1" ] && glimmer=ON || true; \
     dsv41=OFF; [ "$BUILD_DSV41" = "1" ] && dsv41=ON || true; \
     split=OFF; [ "$BUILD_SPLIT" = "1" ] && split=ON || true; \
-    ling=OFF; lingarch=""; if [ "$BUILD_LING32" = "1" ]; then ling=ON; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do if [ "$a" -ge 75 ]; then lingarch="$lingarch;${a}-real"; fi; done; lingarch="${lingarch#;};$last-virtual"; fi; \
+    ling=OFF; [ "$BUILD_LING32" = "1" ] && ling=ON || true; \
     /venv/bin/cmake -G Ninja -S engine -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
         -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_BUILD_HY4=$hy4 -DSTRATA_BUILD_INKLING=$ink -DSTRATA_BUILD_LING32=$ling -DSTRATA_BUILD_NEMOCHONK=$nemo -DSTRATA_BUILD_GLIMMER=$glimmer -DSTRATA_BUILD_DSV41=$dsv41 -DSTRATA_BUILD_SPLIT=$split -DSTRATA_SPLIT_CARDS=2 "-DSTRATA_SPLIT_ARCH=$SPLIT_ARCH" -DLING32_CUDA=$ling "-DLING32_CUDA_ARCH=${lingarch:-86}" \
         -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_HY4_FLASH=ON \
@@ -82,6 +80,7 @@ RUN set -e; \
       /venv/bin/cmake --build build-vision --target strata-vision -j "$(nproc)"; \
     fi
 RUN set -e; \
+    . tools/docker/cuda_architectures.sh; \
     mkdir -p /stage /engine /shapes; \
     cp build/strata /stage/; \
     [ -f build/libstrata_kq.so ] && cp build/libstrata_kq.so /stage/ || true; \
@@ -98,8 +97,6 @@ RUN set -e; \
     echo "{\"version\": \"$ver\", \"source\": \"docker build\", \"archs\": \"$CUDA_ARCHITECTURES\", \"cuda\": \"$cudafull\", \"portable\": true${vision_archs}}" > /stage/BUILD.json; \
     python3 tools/packaging/collect_libs.py --binary build/strata --search /usr/local/cuda/lib64 --out /stage --also 'libcublasLt.so*'; \
     if [ "$BUILD_SPLIT" = "1" ]; then python3 tools/packaging/collect_libs.py --binary build/src/split/strata-split-2 --search /usr/local/cuda/lib64 --out /stage --also 'libcublasLt.so*'; fi; \
-    archs=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do archs="$archs --arch sm_$a"; done; \
-    last=$(echo "$CUDA_ARCHITECTURES" | tr ';,' '  ' | awk '{print $NF}'); \
     python3 tools/packaging/package_engine.py --src /stage --backend cuda --version "$ver" --out /engine $archs --arch "compute_$last" \
         --min-driver nvidia=$mindriver --variant cuda125 --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'libstrata_kq*' --include 'strata-split-*' \
         --include strata-vision --include 'licenses/*'; \
@@ -131,10 +128,9 @@ RUN set -e; \
       [ -n "$ling_bin" ] || { echo "BUILD_LING32=1 but strata-ling32 was not built"; exit 1; }; \
       mkdir -p /stage-ling32 /shapes/ling32/engine /stage-ling32/licenses; \
       cp "$ling_bin" /stage-ling32/strata-ling32; \
-      cp /stage/BUILD.json /stage-ling32/BUILD.json; \
+      python3 -c 'import json,sys; p=json.load(open("/stage/BUILD.json")); p["archs"]=";".join(a.removesuffix("-real") for a in sys.argv[1].split(";")); p.pop("vision_archs", None); json.dump(p,open("/stage-ling32/BUILD.json","w"))' "$lingreal"; \
       cp tools/packaging/ling32/NOTICE-ling32.txt /stage-ling32/licenses/; \
       python3 tools/packaging/collect_libs.py --binary "$ling_bin" --search /usr/local/cuda/lib64 --out /stage-ling32; \
-      ling_archs=""; for a in $(echo "$lingarch" | tr ';,' '  '); do a=${a%-real}; a=${a%-virtual}; ling_archs="$ling_archs --arch sm_$a"; done; \
       python3 tools/packaging/package_engine.py --src /stage-ling32 --backend cuda --shape ling32 --entrypoint strata-ling32 --version "$ver" --out /shapes/ling32/engine $ling_archs \
           --min-driver nvidia=$mindriver --variant cuda125 --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include 'licenses/*'; \
     fi; \

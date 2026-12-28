@@ -6,6 +6,7 @@ on:
     paths:
       - 'compose.yaml'
       - 'compose.release.yaml'
+      - 'compose.offline.yaml'
       - 'tools/docker/**'
       - 'app/host/**'
       - 'engine/**'
@@ -22,6 +23,17 @@ on:
         description: CUDA SM list (A40 86, RTX 4060 89)
         type: string
         default: "86;89"
+        required: true
+      split_arch:
+        description: SM used for the two-card split engine (must be in architectures)
+        type: string
+        default: "86"
+        required: true
+      build_split:
+        description: Build the two-card split engine
+        type: choice
+        options: ["1", "0"]
+        default: "1"
         required: true
 
 concurrency:
@@ -71,15 +83,15 @@ jobs:
           build-args: |
             STRATA_COMMIT=${{ github.sha }}
             CUDA_IMAGE=nvidia/cuda:12.5.0-devel-ubuntu22.04
-            CUDA_ARCHITECTURES=${{ inputs.architectures }}
+            CUDA_ARCHITECTURES=${{ inputs.architectures || '86;89' }}
             BUILD_HY4=1
             BUILD_INKLING=1
             BUILD_LING32=1
             BUILD_NEMOCHONK=1
             BUILD_GLIMMER=1
             BUILD_DSV41=1
-            BUILD_SPLIT=1
-            SPLIT_ARCH=86
+            BUILD_SPLIT=${{ inputs.build_split || '1' }}
+            SPLIT_ARCH=${{ inputs.split_arch || '86' }}
             BUILD_VISION=1
       - name: Verify toolkit, model-free UI and HTTP health
         shell: bash
