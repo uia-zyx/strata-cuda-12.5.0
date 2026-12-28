@@ -126,4 +126,4 @@ jobs:
         run: |
           tag="cuda12.5.0-$SHORT"
           printf 'Image: `%s:cuda12.5.0-%s`\n\nCUDA 12.5.0 / sm_86 and sm_89. Includes Strata app UI and precompiled engine families.\n\nBuild passed model-free HTTP smoke. Real A40 or RTX 4060 inference is NOT verified by this workflow.\n' "$IMAGE" "$SHORT" > release-notes.md
-          gh release create "$tag" compose.yaml compose.release.yaml tools/docker/transfer.py docs/DOCKER_CUDA125.md --title "Strata CUDA 12.5.0 ($SHORT)" --notes-file release-notes.md --target "$GITHUB_SHA"
+          gh release create "$tag" compose.yaml compose.release.yaml compose.offline.yaml tools/docker/transfer.py docs/DOCKER_CUDA125.md --title "Strata CUDA 12.5.0 ($SHORT)" --notes-file release-notes.md --target "$GITHUB_SHA"
