@@ -1,6 +1,16 @@
 name: CUDA 12.5.0 Docker image
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'compose.yaml'
+      - 'compose.release.yaml'
+      - 'tools/docker/**'
+      - 'app/host/**'
+      - 'engine/**'
+      - 'terminal/**'
+      - '.github/workflows/cuda125-compose.yml'
   workflow_dispatch:
     inputs:
       publish:
@@ -81,6 +91,22 @@ jobs:
           curl -fsS http://127.0.0.1:18791/api/health
           docker inspect strata:ci-cuda125 --format '{{.Id}}'
           echo 'Model-free UI HTTP smoke passed. GPU inference NOT tested (runner has no A40).'
+      - name: Verify offline image-and-volume export/import
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/docker/transfer.py
+          docker volume create strata-cuda125_strata-data
+          docker run --rm --network none --entrypoint /bin/sh \
+            -v strata-cuda125_strata-data:/data strata:ci-cuda125 \
+            -c 'mkdir -p /data/Strata-data/models; printf offline-fixture > /data/Strata-data/models/transfer-check.txt'
+          python3 tools/docker/transfer.py export "$RUNNER_TEMP/strata-offline-test" --image strata:ci-cuda125
+          docker volume rm strata-cuda125_strata-data
+          python3 tools/docker/transfer.py import "$RUNNER_TEMP/strata-offline-test"
+          docker run --rm --network none --entrypoint /bin/sh \
+            -v strata-cuda125_strata-data:/data:ro strata:ci-cuda125 \
+            -c 'test "$(cat /data/Strata-data/models/transfer-check.txt)" = offline-fixture'
+          echo 'Offline round-trip verified without GPU or model weights.'
       - name: Push image to GHCR after passing checks
         if: ${{ inputs.publish }}
         env:
@@ -100,4 +126,4 @@ jobs:
         run: |
           tag="cuda12.5.0-$SHORT"
           printf 'Image: `%s:cuda12.5.0-%s`\n\nCUDA 12.5.0 / sm_86 and sm_89. Includes Strata app UI and precompiled engine families.\n\nBuild passed model-free HTTP smoke. Real A40 or RTX 4060 inference is NOT verified by this workflow.\n' "$IMAGE" "$SHORT" > release-notes.md
-          gh release create "$tag" compose.yaml --title "Strata CUDA 12.5.0 ($SHORT)" --notes-file release-notes.md --target "$GITHUB_SHA"
+          gh release create "$tag" compose.yaml compose.release.yaml tools/docker/transfer.py docs/DOCKER_CUDA125.md --title "Strata CUDA 12.5.0 ($SHORT)" --notes-file release-notes.md --target "$GITHUB_SHA"
