@@ -25,6 +25,9 @@ services:
       XDG_STATE_HOME: /data/state
       XDG_CONFIG_HOME: /data/config
       HOME: /data/home
+      STRATA_HOME: /data/host
+      STRATA_DOCUMENTS_DIR: /data/home/Documents
+      STRATA_WORKSPACE: /data/workspace
       CUDA_MODULE_LOADING: LAZY
       CUDA_CACHE_PATH: /data/cuda-cache
       CUDA_CACHE_MAXSIZE: "2147483648"
