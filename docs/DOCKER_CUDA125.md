@@ -89,6 +89,60 @@ a network isolation guarantee.
 Do not delete the `strata-data` volume: it holds weights, keys, settings and
 other state. Use `docker compose down`, not `docker compose down -v`.
 
+## Move to another computer with no Internet
+
+**Portable deployment is a pair:** an OCI/Docker image (the compiled Strata
+engines, CUDA 12.5 runtime, Node host and UI) **plus the persistent Docker volume**
+(model weights, prepared caches and draft weights, model run configs, chat history
+and app settings). Copying the volume alone is insufficient unless the matching
+image is already on the destination. A Docker volume archive is independent of
+the source machine's host directory or Docker storage driver because every
+important path inside the container remains stable under `/data`.
+
+1. On the first computer, download the model, draft weights, vision files and
+   any required model-specific extras **through the UI**. Confirm that the
+   actual model runs. Then **stop the application** (no active writes):
+   ```bash
+   docker compose down
+   python3 tools/docker/transfer.py export /mnt/usb/strata-offline
+   ```
+   The export refuses to run while the model volume is mounted by a running
+   container. If you used the release image instead of building locally,
+   choose the exact image tag with `--image ghcr.io/uia-zyx/strata-cuda-12.5.0:cuda12.5.0-a40`.
+   It saves `image.tar`, `data.tar.gz`, a SHA-256 manifest, a transfer tool,
+   both Compose definitions and an offline `.env` file.
+
+2. Copy the **whole** `strata-offline` directory to the second computer.
+   Docker Engine, Compose and NVIDIA GPU support must already work there.
+   **No git clone, docker pull, pip, npm or Hugging Face download is needed**:
+   ```bash
+   cd /mnt/usb/strata-offline
+   python3 transfer.py import .
+   docker compose -f compose.release.yaml -f compose.offline.yaml up -d --pull never
+   ```
+   Open **http://127.0.0.1:8791/**; the desktop-style Models screen is
+   displayed and installed models can be launched immediately. The internal
+   Compose network has no outside route. The HTTP port is published to
+   loopback; check availability on the installed Docker version.
+
+3. The restore intentionally refuses to overwrite a volume named
+   `strata-cuda125_strata-data`; move or back up an existing installation
+   before restoring. SHA-256 checks ensure the two transferred archives were
+   not accidentally corrupted.
+
+**Data confidentiality:** the volume can contain chat histories, saved
+prompts, model files and API credentials. Treat the archive as sensitive and
+encrypt the USB drive or other transport media. Checksums are integrity
+checks, not signatures or encryption.
+
+**Hardware portability is conditional:** model weights can be carried between
+A40 systems without redownloading, but GPU tuning and compiled runtime caches
+may be hardware- or driver-specific. On a different GPU, clear/rebuild
+incompatible caches or retune locally; do not assume every saved model run
+configuration matches the destination. The container cannot upgrade a host
+driver, and a model that requires more GPU/RAM than the destination has might
+not start. For RTX 4060, the image must have been built for sm_89 as well.
+
 ## Multi-GPU and multi-user performance
 
 - `sm_86` native machine code for A40; avoid pretending the two 48-GiB
