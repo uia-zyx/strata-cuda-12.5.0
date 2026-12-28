@@ -1,6 +1,6 @@
 // Cleanroom multi-GPU peer VRAM expert pooling (--gpu-mode peer) and layer-split planning (--layer-split)
-// for Hy4.1-Flash CUDA. Supports P2P direct access when PCIe topology allows and gracefully falls back
-// to cudaMemcpyPeerAsync when P2P is unavailable. Zero env vars required.
+// for Hy4.1-Flash CUDA. The opt-in planar cache requires a verified direct link;
+// otherwise the established RAM/file route remains available.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -189,7 +189,8 @@ public:
         return Result::hit;
     }
 
-    Result store_planes(int key, void* const src[3], const size_t bytes[3], cudaStream_t stream) {
+    Result store_planes(int key, void* const src[3], const size_t bytes[3], cudaStream_t stream,
+                        int protect_key = -1) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!direct_cache()) return Result::miss;
         if (!bind(stream) || !valid_planes(bytes)) return Result::error;
@@ -199,8 +200,12 @@ public:
         int slot;
         if (pg.next_free < pg.num_slots) slot = pg.next_free++;
         else {
-            while (pg.used[(size_t)pg.clock_hand]) {
-                pg.used[(size_t)pg.clock_hand] = 0;
+            // Do not evict the expert we are about to refill from this peer.
+            // Every pool has at least 16 slots, so CLOCK always has a victim.
+            while ((protect_key >= 0 && pg.key_of[(size_t)pg.clock_hand] == protect_key) ||
+                   pg.used[(size_t)pg.clock_hand]) {
+                if (protect_key < 0 || pg.key_of[(size_t)pg.clock_hand] != protect_key)
+                    pg.used[(size_t)pg.clock_hand] = 0;
                 pg.clock_hand = (pg.clock_hand + 1) % pg.num_slots;
             }
             slot = pg.clock_hand;

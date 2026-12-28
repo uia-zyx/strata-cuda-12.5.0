@@ -1110,7 +1110,8 @@ struct ExpertSlices {
         using Result = own::PeerExpertPool::Result;
         if (m.outgoing_key >= 0) {
             const auto before = peer_pool->stores();
-            if (peer_pool->store_planes(m.outgoing_key, planes, q.stride_r, copy) == Result::error)
+            if (peer_pool->store_planes(m.outgoing_key, planes, q.stride_r, copy,
+                                       layer * n_expert + m.expert) == Result::error)
                 return false;
             if (peer_pool->stores() != before) d2d_bytes += q.slot_bytes;
         }

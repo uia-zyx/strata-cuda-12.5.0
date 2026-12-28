@@ -50,8 +50,9 @@ int main() {
     CHECK(cache.fetch_planes(5, dst, bytes, stream) == Result::hit && matches(5));
     CHECK(cache.fetch_planes(5, dst, bytes, other) == Result::error); // a different stream cannot race the slot
     fill(17);
-    CHECK(cache.store_planes(17, src, bytes, stream) == Result::hit);
-    CHECK(cache.fetch_planes(0, dst, bytes, stream) == Result::miss); // CLOCK eviction
+    CHECK(cache.store_planes(17, src, bytes, stream, 0) == Result::hit);
+    CHECK(cache.fetch_planes(0, dst, bytes, stream) == Result::hit && matches(0)); // protected refill
+    CHECK(cache.fetch_planes(1, dst, bytes, stream) == Result::miss); // CLOCK skips incoming
     CHECK(cache.fetch_planes(17, dst, bytes, stream) == Result::hit && matches(17));
     const size_t invalid[3] = {64, 1, 1};
     CHECK(cache.fetch_planes(17, dst, invalid, stream) == Result::error);
