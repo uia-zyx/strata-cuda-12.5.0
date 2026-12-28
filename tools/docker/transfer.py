@@ -47,7 +47,7 @@ def ensure_stopped(volume):
 def export_bundle(folder, image, volume):
     folder = folder.resolve()
     folder.mkdir(parents=True, exist_ok=True)
-    for name in ("image.tar", "data.tar.gz", "manifest.json", "compose.release.yaml", "transfer.py", ".env"):
+    for name in ("image.tar", "data.tar.gz", "manifest.json", "compose.release.yaml", "compose.offline.yaml", "transfer.py", ".env"):
         if (folder / name).exists():
             raise RuntimeError("Refusing to overwrite " + str(folder / name))
     output("image", "inspect", image, "--format", "{{.Id}}")
@@ -67,6 +67,7 @@ def export_bundle(folder, image, volume):
     }
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     shutil.copyfile(str(ROOT / "compose.release.yaml"), str(folder / "compose.release.yaml"))
+    shutil.copyfile(str(ROOT / "compose.offline.yaml"), str(folder / "compose.offline.yaml"))
     shutil.copyfile(str(ROOT / "tools/docker/transfer.py"), str(folder / "transfer.py"))
     (folder / ".env").write_text(
         "STRATA_IMAGE=" + image + "\nSTRATA_OFFLINE=1\n", encoding="utf-8")
@@ -105,7 +106,7 @@ def import_bundle(folder):
         print("Import failed; inspect " + VOLUME + " before retrying.", file=sys.stderr)
         raise
     print("Import complete. Start from the bundle folder:")
-    print("  docker compose -f compose.release.yaml up -d --pull never")
+    print("  docker compose -f compose.release.yaml -f compose.offline.yaml up -d --pull never")
     print("  http://127.0.0.1:8791/#/models")
     print("A compatible host NVIDIA driver and working Docker GPU runtime are still required.")
 
