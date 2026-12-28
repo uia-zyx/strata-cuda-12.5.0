@@ -1095,6 +1095,98 @@ struct ExpertSlices {
         return file.pread_at(offset, dst, bytes);
     }
 
+    bool peer_cache_active() const { return peer_pool && peer_pool->direct_cache(); }
+
+    // Make a shadow of an evicted immutable expert and try the incoming key.
+    // The existing owner/slot tables remain authoritative; a peer miss is
+    // resolved from the original RAM/file source. All three planes are on
+    // the same ordered DMA stream, never exposed after a partial copy.
+    bool peer_replace(int layer, const Miss& m, const TierPool& q, bool& fetched) {
+        fetched = false;
+        if (!peer_cache_active()) return true;
+        void* planes[3];
+        for (int r = 0; r < 3; ++r)
+            planes[r] = static_cast<uint8_t*>(tier.p) + q.plane[r] + (size_t)m.slot * q.stride_r[r];
+        using Result = own::PeerExpertPool::Result;
+        if (m.outgoing_key >= 0) {
+            const auto before = peer_pool->stores();
+            if (peer_pool->store_planes(m.outgoing_key, planes, q.stride_r, copy) == Result::error)
+                return false;
+            if (peer_pool->stores() != before) d2d_bytes += q.slot_bytes;
+        }
+        const auto result = peer_pool->fetch_planes(layer * n_expert + m.expert, planes, q.stride_r, copy);
+        if (result == Result::error) return false;
+        fetched = result == Result::hit;
+        if (fetched) {
+            d2d_bytes += q.slot_bytes;
+            ++n_fetch;
+        }
+        return true;
+    }
+
+    // Filter peer hits before the ordinary file/pinned producer starts.
+    bool peer_filter(int layer, const TierPool& q, const std::vector<Miss>& missing, std::vector<Miss>& host_missing) {
+        host_missing.clear();
+        host_missing.reserve(missing.size());
+        for (const Miss& m : missing) {
+            bool fetched = false;
+            if (!peer_replace(layer, m, q, fetched)) return false;
+            if (!fetched) host_missing.push_back(m);
+        }
+        return true;
+    }
+
+    // Exclusive tiers still keep the RAM complement (it is also the CPU
+    // experts' source). Mirror evicted experts to peer VRAM, then prefer
+    // incoming peer hits. Keep every swap ordered on the copy stream so
+    // neither the spare RAM slot nor the three primary planes can race.
+    // The original overlapped plane transfers remain the default route.
+    bool transfer_peer_pinned_group(int layer, const size_t sizes[3], const std::vector<Miss>& missing) {
+        auto& q = pools[pool_of[layer]];
+        size_t spare = q.ram_spare;
+        const auto absent = core::detail::kNoCacheComplement;
+        for (const Miss& m : missing) {
+            const int key = layer * n_expert + m.expert;
+            const auto incoming = ram_offset[key];
+            if (incoming == absent) return false;
+            const bool swap = m.outgoing_key >= 0;
+            if (swap && ram_offset[m.outgoing_key] != absent) return false;
+            // Keep the exclusive CPU/RAM copy authoritative before any
+            // peer refill can overwrite the outgoing GPU slot.
+            size_t plane = 0;
+            for (int r = 0; r < 3; ++r) {
+                auto* gpu = static_cast<uint8_t*>(tier.p) + q.plane[r] + (size_t)m.slot * q.stride_r[r];
+                if (swap && cudaMemcpyAsync(pinned_ram + spare + plane, gpu, q.stride_r[r],
+                                           cudaMemcpyDeviceToHost, copy) != cudaSuccess) return false;
+                plane += q.stride_r[r];
+            }
+            bool fetched = false;
+            if (!peer_replace(layer, m, q, fetched)) return false;
+            if (!fetched) {
+                plane = 0;
+                for (int r = 0; r < 3; ++r) {
+                    auto* gpu = static_cast<uint8_t*>(tier.p) + q.plane[r] + (size_t)m.slot * q.stride_r[r];
+                    if (cudaMemcpyAsync(gpu, pinned_ram + incoming + plane, sizes[r],
+                                        cudaMemcpyHostToDevice, copy) != cudaSuccess) return false;
+                    plane += q.stride_r[r];
+                }
+                h2d_bytes += sizes[0] + sizes[1] + sizes[2];
+                ++n_fetch;
+            }
+            if (swap) spare = incoming;
+        }
+        if (cudaStreamSynchronize(copy) != cudaSuccess) return false;
+        for (const Miss& m : missing) {
+            if (m.outgoing_key < 0) continue;
+            auto& incoming = ram_offset[layer * n_expert + m.expert];
+            ram_offset[m.outgoing_key] = q.ram_spare;
+            q.ram_spare = incoming;
+            incoming = absent;
+            ++exchanges;
+        }
+        return true;
+    }
+
     // Reuse the group's copy stream and one spare RAM slot per quantization layout.
     // The first victim lands in the spare, then each upload frees its source for
     // the next victim. Stream ordering protects the source even across layers.
@@ -1154,12 +1246,48 @@ struct ExpertSlices {
     // owner map is published by the caller only after the copy stream has completed.
     bool transfer_exclusive(int layer,
                             const size_t sizes[3], const std::vector<Miss>& missing) {
-        if (pinned_ram) return transfer_pinned_group(layer, sizes, missing);
+        if (pinned_ram) {
+            if (peer_cache_active()) return transfer_peer_pinned_group(layer, sizes, missing);
+            return transfer_pinned_group(layer, sizes, missing);
+        }
         const auto& q = pools[pool_of[layer]];
         for (const Miss& m : missing) {
             const int key = layer * n_expert + m.expert;
             if (ram_offset[key] == core::detail::kNoCacheComplement) return false;
             const bool swap = m.outgoing_key >= 0;
+            // Pageable exclusive tier: the existing two pinned exchange
+            // blobs remain the fallback. Preserve the victim for RAM first;
+            // a direct peer hit avoids copying the incoming RAM blob at all.
+            if (peer_cache_active()) {
+                size_t at = 0;
+                for (int r = 0; r < 3; ++r) {
+                    auto* gpu = static_cast<uint8_t*>(tier.p) + q.plane[r] + (size_t)m.slot*q.stride_r[r];
+                    if (swap && cudaMemcpyAsync(exchange + slot_bytes + at, gpu, q.stride_r[r],
+                                                cudaMemcpyDeviceToHost, copy) != cudaSuccess) return false;
+                    at += q.stride_r[r];
+                }
+                bool fetched = false;
+                if (!peer_replace(layer, m, q, fetched)) return false;
+                if (!fetched) {
+                    at = 0;
+                    for (int r = 0; r < 3; ++r) {
+                        auto* gpu = static_cast<uint8_t*>(tier.p) + q.plane[r] + (size_t)m.slot*q.stride_r[r];
+                        std::memcpy(exchange + at, ram_plane(key, r), sizes[r]);
+                        if (cudaMemcpyAsync(gpu, exchange + at, sizes[r], cudaMemcpyHostToDevice, copy) != cudaSuccess)
+                            return false;
+                        at += q.stride_r[r];
+                    }
+                    h2d_bytes += sizes[0] + sizes[1] + sizes[2];
+                    ++n_fetch;
+                }
+                if (cudaStreamSynchronize(copy) != cudaSuccess) return false;
+                if (swap) {
+                    std::memcpy(ram_pool.get() + ram_offset[key], exchange + slot_bytes, q.slot_bytes);
+                    if (!core::detail::exchange_cache_complement(ram_offset, key, m.outgoing_key)) return false;
+                    ++exchanges;
+                }
+                continue;
+            }
             size_t pos = 0;
             for (int r = 0; r < 3; ++r) {
                 auto* gpu = static_cast<uint8_t*>(tier.p) + q.plane[r] + size_t(m.slot) * q.stride_r[r];
@@ -1483,9 +1611,13 @@ struct ExpertSlices {
         return cudaStreamSynchronize(copy)==cudaSuccess;
     }
 
-    bool stage_async(AsyncLayer& a, const std::vector<Miss>& missing) {
-        if (missing.empty()) return true;
-        if (exclusive) return transfer_exclusive(a.block, a.stride, missing);
+    bool stage_async(AsyncLayer& a, const std::vector<Miss>& all_missing) {
+        if (all_missing.empty()) return true;
+        if (exclusive) return transfer_exclusive(a.block, a.stride, all_missing);
+        std::vector<Miss> host_missing;
+        if (peer_cache_active() && !peer_filter(a.block, pools[a.pool], all_missing, host_missing)) return false;
+        const auto& missing = peer_cache_active() ? host_missing : all_missing;
+        if (missing.empty()) return cudaStreamSynchronize(copy) == cudaSuccess;
         const void* sources[kWays][3] = {};
         bool direct = async_direct;
         for(const Miss& m:missing) for(int r=0;r<3;++r) {
@@ -2050,7 +2182,12 @@ struct ExpertSlices {
     ~ExpertSlices() {
         stop_window();
         stop_async();
-        if (exclusive && copy) cudaStreamSynchronize(copy); // also drains partial groups on failure
+        if ((exclusive || peer_cache_active()) && copy) cudaStreamSynchronize(copy); // also drains partial groups on failure
+        if (peer_cache_active()) {
+            std::fprintf(stderr, "HY4_FLASH_PEER_CACHE hits=%llu stores=%llu peer_bytes=%llu\n",
+                         (unsigned long long)peer_pool->hits(), (unsigned long long)peer_pool->stores(), d2d_bytes);
+        }
+        peer_pool.reset(); // the peer's ordered stream must still exist here
         for (auto stream : plane_streams) if (stream) {
             cudaStreamSynchronize(stream);
             cudaStreamDestroy(stream);
@@ -2261,7 +2398,11 @@ struct ExpertSlices {
         }
         // Multi-GPU peer VRAM expert pool (--gpu-mode peer / --hy4-peer-device N)
         const int peer_dev = own::peer_device();
-        if (peer_dev >= 0 && !complete && n_pools > 0) {
+        bool verified_cache = false;
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        verified_cache = strata::mgpu::cuda_peer::policy() == strata::mgpu::cuda_peer::Policy::verified;
+#endif
+        if (peer_dev >= 0 && !complete && n_pools > 0 && (!verified_cache || !pools_full)) {
             std::size_t max_slot = 0;
             for (int p = 0; p < n_pools; ++p) max_slot = std::max(max_slot, pools[p].slot_bytes);
             int primary_dev = 0;
@@ -2276,7 +2417,7 @@ struct ExpertSlices {
             if (!peers.empty()) {
                 std::string perr;
                 if (!peer_pool) peer_pool = std::make_unique<own::PeerExpertPool>();
-                if (!peer_pool->init(primary_dev, peers, max_slot, (1536ull << 20), perr)) {
+                if (!peer_pool->init(primary_dev, peers, max_slot, (1536ull << 20), perr, verified_cache)) {
                     std::fprintf(stderr, "hy4_flash: peer pool unavailable (%s); continuing with primary GPU + RAM\n",
                                  perr.c_str());
                     peer_pool.reset();
@@ -2991,6 +3132,9 @@ struct ExpertSlices {
         if (exclusive && !miss.empty()) {
             if (!transfer_exclusive(block, stride, miss)) return false;
         } else if (!miss.empty()) {
+            std::vector<Miss> host_missing;
+            if (peer_cache_active() && !peer_filter(block, q, miss, host_missing)) return false;
+            const auto& pending = peer_cache_active() ? host_missing : miss;
             static const bool direct_option=[] {
                 const char* v=std::getenv("STRATA_HY4_FLASH_VERIFY_DIRECT_DMA");return v&&std::atoi(v)!=0;
             }();
@@ -3000,8 +3144,9 @@ struct ExpertSlices {
             const auto t0 = std::chrono::steady_clock::now();
             bool bad = false;
             { OffloadNvtx stage_nvtx("hy4-flash.mmap_to_pinned");
-            if (!direct) pool->run((int) miss.size(), [&](int i) {
-                const Miss& m = miss[(std::size_t) i];
+            std::atomic<bool> bad_read{false};
+            if (!direct && !pending.empty()) pool->run((int) pending.size(), [&](int i) {
+                const Miss& m = pending[(std::size_t) i];
                 for (int r = 0; r < 3; ++r) {
                     const std::size_t n = stride[r];
                     const uint64_t off = base[r] + (uint64_t) m.expert * n;
@@ -3009,7 +3154,7 @@ struct ExpertSlices {
                     if (src == nullptr) {
                         uint8_t* mine = host.data() + (std::size_t) m.pin_slot * host_stride + plane_h[r];
                         if (!gg->pread_at(off, mine, n)) {
-                            bad = true;
+                            bad_read.store(true, std::memory_order_relaxed);
                             return;
                         }
                         src = mine;
@@ -3017,12 +3162,13 @@ struct ExpertSlices {
                     std::memcpy(static_cast<char*>(pin[m.pin_slot][r]), src, n);
                 }
             });
+            bad = bad_read.load(std::memory_order_relaxed);
             } // pinned staging
             if (bad) return false;
             t_read += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             OffloadNvtx upload_nvtx("hy4-flash.enqueue_expert_h2d");
             char* tbase = static_cast<char*>(tier.p);
-            for (const Miss& m : miss) {
+            for (const Miss& m : pending) {
                 for (int r = 0; r < 3; ++r) {
                     const std::size_t n = stride[r];
                     if (gg->copy_expert_async(tbase + q.plane[r] + (std::size_t) m.slot * q.stride_r[r],
@@ -3034,7 +3180,7 @@ struct ExpertSlices {
             }
             cudaEventRecord(ev_copy[0], copy);
             ev_copy_set[0] = true;
-            n_fetch += (long) miss.size();
+            n_fetch += (long) pending.size();
         }
 
         // The index itself, and the one wait the arithmetic needs: everything staged above is on the copy

@@ -30,6 +30,8 @@ struct PeerGpu {
     bool explicit_stage = false;    // shared policy declined direct CUDA
     void* stage = nullptr;          // lazy, one expert; reused only after completion
     cudaStream_t stage_stream = nullptr;
+    cudaStream_t peer_stream = nullptr; // verified planar cache uploads on the receiver
+    cudaEvent_t source_ready = nullptr, peer_done = nullptr;
     void* pool = nullptr;
     std::size_t capacity_bytes = 0;
     std::size_t slot_bytes = 0;
@@ -48,10 +50,11 @@ public:
     PeerExpertPool& operator=(const PeerExpertPool&) = delete;
 
     bool init(int primary_dev, const std::vector<int>& peer_devs, std::size_t slot_bytes,
-              std::size_t headroom_bytes, std::string& err) {
+              std::size_t headroom_bytes, std::string& err, bool verified_cache = false) {
         release();
         primary_ = primary_dev;
         slot_bytes_ = slot_bytes;
+        direct_cache_ = verified_cache;
         if (slot_bytes == 0 || peer_devs.empty()) return true;
 
         int saved_dev = primary_dev;
@@ -73,11 +76,6 @@ public:
             const int slots = (int) std::min<std::size_t>(usable / slot_bytes, 65536u);
             if (slots < 16) continue;
             const std::size_t alloc_bytes = (std::size_t) slots * slot_bytes;
-            void* ptr = nullptr;
-            if (cudaMalloc(&ptr, alloc_bytes) != cudaSuccess) {
-                cudaGetLastError();
-                continue;
-            }
             bool p2p = false;
             bool shared_peer_policy = false;
 #if STRATA_MGPU_CUDA_P2P_RUNTIME
@@ -97,6 +95,13 @@ public:
                     cudaGetLastError();
                 }
             }
+            // The new cache is only useful with a verified direct link.
+            // If unavailable, keep the established RAM/file route and do
+            // not consume the secondary card's free memory.
+            if (verified_cache && !p2p) continue;
+            if (cudaSetDevice(dev) != cudaSuccess) { cudaGetLastError(); continue; }
+            void* ptr = nullptr;
+            if (cudaMalloc(&ptr, alloc_bytes) != cudaSuccess) { cudaGetLastError(); continue; }
             PeerGpu pg;
             pg.device = dev;
             pg.p2p_enabled = p2p;
@@ -107,6 +112,17 @@ public:
             pg.num_slots = slots;
             pg.key_of.assign((std::size_t) slots, -1);
             pg.used.assign((std::size_t) slots, 0);
+            if (verified_cache) {
+                bool ok = cudaStreamCreateWithFlags(&pg.peer_stream, cudaStreamNonBlocking) == cudaSuccess &&
+                          cudaEventCreateWithFlags(&pg.peer_done, cudaEventDisableTiming) == cudaSuccess &&
+                          cudaSetDevice(primary_) == cudaSuccess &&
+                          cudaEventCreateWithFlags(&pg.source_ready, cudaEventDisableTiming) == cudaSuccess;
+                if (!ok) {
+                    cudaGetLastError();
+                    destroy_peer(pg);
+                    continue;
+                }
+            }
             peers_.push_back(std::move(pg));
             std::fprintf(stderr, "HY4_FLASH_PEER_POOL gpu=%d slots=%d (%.2f GiB, p2p=%d)\n",
                          dev, slots, (double) alloc_bytes / (double) (1ull << 30), (int) p2p);
@@ -123,18 +139,17 @@ public:
     void release() {
         int saved_dev = 0;
         const bool had = cudaGetDevice(&saved_dev) == cudaSuccess;
-        for (auto& pg : peers_) {
-            if (pg.pool && pg.device >= 0) {
-                cudaSetDevice(pg.device);
-                if (pg.stage_stream) { cudaStreamSynchronize(pg.stage_stream); cudaStreamDestroy(pg.stage_stream); }
-                if (pg.stage) cudaFreeHost(pg.stage);
-                cudaFree(pg.pool);
-                pg.pool = nullptr;
-            }
-        }
+        // All published entries are ordered on this one primary stream.
+        // Drain it before freeing any peer buffers, even after an enqueue error.
+        if (ordered_stream_ && cudaSetDevice(primary_) == cudaSuccess)
+            cudaStreamSynchronize(ordered_stream_);
+        for (auto& pg : peers_) destroy_peer(pg);
         if (had) cudaSetDevice(saved_dev);
         peers_.clear();
         index_.clear();
+        ordered_stream_ = nullptr;
+        direct_cache_ = false;
+        rr_ = 0;
         hits_ = 0;
         stores_ = 0;
     }
@@ -144,6 +159,83 @@ public:
         std::size_t s = 0;
         for (const auto& p : peers_) s += (std::size_t) p.num_slots;
         return s;
+    }
+
+    bool direct_cache() const { return direct_cache_ && !peers_.empty(); }
+    enum class Result { miss, hit, error };
+
+    // Model weights are immutable. The existing primary cache stores the
+    // three planes separately, so copy from/to their actual addresses
+    // without packing into an extra device buffer. The same layout is used
+    // for a key at eviction and refill. Every call uses the primary's one
+    // expert DMA stream, including when async decode is the caller.
+    Result fetch_planes(int key, void* const dst[3], const size_t bytes[3], cudaStream_t stream) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!direct_cache()) return Result::miss;
+        if (!bind(stream) || !valid_planes(bytes)) return Result::error;
+        const auto it = index_.find(key);
+        if (it == index_.end()) return Result::miss;
+        auto& pg = peers_[(size_t)(it->second >> 32)];
+        const size_t slot = (uint32_t)it->second;
+        const auto* src = static_cast<const uint8_t*>(pg.pool) + slot * pg.slot_bytes;
+        size_t at = 0;
+        for (int r = 0; r < 3; ++r) {
+            if (cudaMemcpyPeerAsync(dst[r], primary_, src + at, pg.device, bytes[r], stream) != cudaSuccess)
+                return Result::error;
+            at += bytes[r];
+        }
+        pg.used[slot] = 1;
+        ++hits_;
+        return Result::hit;
+    }
+
+    Result store_planes(int key, void* const src[3], const size_t bytes[3], cudaStream_t stream) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!direct_cache()) return Result::miss;
+        if (!bind(stream) || !valid_planes(bytes)) return Result::error;
+        if (index_.find(key) != index_.end()) return Result::hit; // immutable copy already cached
+        const size_t pi = rr_++ % peers_.size();
+        auto& pg = peers_[pi];
+        int slot;
+        if (pg.next_free < pg.num_slots) slot = pg.next_free++;
+        else {
+            while (pg.used[(size_t)pg.clock_hand]) {
+                pg.used[(size_t)pg.clock_hand] = 0;
+                pg.clock_hand = (pg.clock_hand + 1) % pg.num_slots;
+            }
+            slot = pg.clock_hand;
+            pg.clock_hand = (pg.clock_hand + 1) % pg.num_slots;
+            if (pg.key_of[(size_t)slot] >= 0) index_.erase(pg.key_of[(size_t)slot]);
+        }
+        pg.key_of[(size_t)slot] = -1;
+        pg.used[(size_t)slot] = 0;
+        auto* dst = static_cast<uint8_t*>(pg.pool) + (size_t)slot * pg.slot_bytes;
+        // Submit on the receiving device. Record the source before the peer
+        // waits; wait for its copy before the primary overwrites the victim.
+        if (cudaEventRecord(pg.source_ready, stream) != cudaSuccess) return Result::error;
+        if (cudaSetDevice(pg.device) != cudaSuccess) return Result::error;
+        bool ok = cudaStreamWaitEvent(pg.peer_stream, pg.source_ready, 0) == cudaSuccess;
+        size_t at = 0;
+        for (int r = 0; ok && r < 3; ++r) {
+            ok = cudaMemcpyPeerAsync(dst + at, pg.device, src[r], primary_, bytes[r], pg.peer_stream) == cudaSuccess;
+            at += bytes[r];
+        }
+        if (ok) ok = cudaEventRecord(pg.peer_done, pg.peer_stream) == cudaSuccess;
+        // If a submission failed, drain any earlier submitted copies before
+        // letting the caller reuse those primary addresses.
+        if (!ok) cudaStreamSynchronize(pg.peer_stream);
+        if (cudaSetDevice(primary_) != cudaSuccess) return Result::error;
+        if (!ok) return Result::error;
+        if (cudaStreamWaitEvent(stream, pg.peer_done, 0) != cudaSuccess) {
+            if (cudaSetDevice(pg.device) == cudaSuccess) cudaStreamSynchronize(pg.peer_stream);
+            cudaSetDevice(primary_);
+            return Result::error;
+        }
+        pg.key_of[(size_t)slot] = key;
+        pg.used[(size_t)slot] = 1;
+        index_[key] = (uint64_t(pi) << 32) | (uint32_t)slot;
+        ++stores_;
+        return Result::hit;
     }
 
     /// Copy an expert blob from a peer GPU's VRAM pool directly to `dst_primary` on `primary_`.
@@ -207,6 +299,31 @@ public:
     uint64_t stores() const { return stores_; }
 
 private:
+    bool bind(cudaStream_t stream) {
+        int d = -1;
+        if (!stream || cudaGetDevice(&d) != cudaSuccess || d != primary_) return false;
+        if (!ordered_stream_) ordered_stream_ = stream;
+        return ordered_stream_ == stream;
+    }
+    bool valid_planes(const size_t bytes[3]) const {
+        size_t n = 0;
+        for (int r = 0; r < 3; ++r) {
+            if (!bytes[r] || bytes[r] > slot_bytes_ - n) return false;
+            n += bytes[r];
+        }
+        return true;
+    }
+    void destroy_peer(PeerGpu& pg) {
+        if (pg.device < 0 || cudaSetDevice(pg.device) != cudaSuccess) return;
+        if (pg.peer_stream) cudaStreamSynchronize(pg.peer_stream);
+        if (pg.peer_done) cudaEventDestroy(pg.peer_done);
+        if (pg.peer_stream) cudaStreamDestroy(pg.peer_stream);
+        if (pg.stage_stream) { cudaStreamSynchronize(pg.stage_stream); cudaStreamDestroy(pg.stage_stream); }
+        if (pg.stage) cudaFreeHost(pg.stage);
+        if (pg.pool) cudaFree(pg.pool);
+        pg.pool = nullptr;
+        if (pg.source_ready && cudaSetDevice(primary_) == cudaSuccess) cudaEventDestroy(pg.source_ready);
+    }
     // The passed stream belongs to the primary. Keep its ordering and the
     // staging buffer alive across both copies. Only this compatibility path
     // waits on the host; a verified link retains the original async peer DMA.
@@ -239,6 +356,8 @@ private:
         return restore();
     }
     int primary_ = 0;
+    bool direct_cache_ = false;
+    cudaStream_t ordered_stream_ = nullptr;
     std::size_t slot_bytes_ = 0;
     std::vector<PeerGpu> peers_;
     std::unordered_map<int, uint64_t> index_;
