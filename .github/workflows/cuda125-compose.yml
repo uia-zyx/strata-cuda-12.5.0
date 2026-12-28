@@ -1,0 +1,103 @@
+name: CUDA 12.5.0 Docker image
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish tested image to GHCR and create a GitHub Release
+        type: boolean
+        default: false
+        required: true
+      architectures:
+        description: CUDA SM list (A40 86, RTX 4060 89)
+        type: string
+        default: "86;89"
+        required: true
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          docker system prune -af || true
+          df -h /
+      - name: Configure multiarch builder
+        uses: docker/setup-buildx-action@v3
+      - name: Authenticate to GHCR
+        if: ${{ inputs.publish }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Metadata
+        id: meta
+        shell: bash
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "short=${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+      - name: Build CUDA 12.5.0 from project sources
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: tools/docker/Dockerfile.src
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: strata:ci-cuda125
+          build-args: |
+            STRATA_COMMIT=${{ github.sha }}
+            CUDA_IMAGE=nvidia/cuda:12.5.0-devel-ubuntu22.04
+            CUDA_ARCHITECTURES=${{ inputs.architectures }}
+            BUILD_HY4=1
+            BUILD_INKLING=1
+            BUILD_LING32=1
+            BUILD_NEMOCHONK=1
+            BUILD_GLIMMER=1
+            BUILD_DSV41=1
+            BUILD_VISION=1
+      - name: Verify toolkit, model-free UI and HTTP health
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/sh strata:ci-cuda125 -c 'test -f /opt/strata/terminal/strata.py && test -f /opt/strata/host/dist/index.html && test -x /usr/local/bin/node && node --version'
+          docker run -d --name strata-ui-smoke -p 127.0.0.1:18791:8791 \
+            -e NVIDIA_VISIBLE_DEVICES=void -e STRATA_OFFLINE=1 strata:ci-cuda125
+          trap 'docker logs strata-ui-smoke || true; docker rm -f strata-ui-smoke || true' EXIT
+          for i in $(seq 1 90); do
+            if curl -fsS --max-time 2 http://127.0.0.1:18791/api/health >/dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:18791/ | grep -q '<html'
+          curl -fsS http://127.0.0.1:18791/api/health
+          docker inspect strata:ci-cuda125 --format '{{.Id}}'
+          echo 'Model-free UI HTTP smoke passed. GPU inference NOT tested (runner has no A40).'
+      - name: Push image to GHCR after passing checks
+        if: ${{ inputs.publish }}
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          SHORT: ${{ steps.meta.outputs.short }}
+        run: |
+          docker tag strata:ci-cuda125 "$IMAGE:cuda12.5.0-$SHORT"
+          docker tag strata:ci-cuda125 "$IMAGE:cuda12.5.0-a40"
+          docker push "$IMAGE:cuda12.5.0-$SHORT"
+          docker push "$IMAGE:cuda12.5.0-a40"
+      - name: Create source-linked release with Compose
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          SHORT: ${{ steps.meta.outputs.short }}
+        run: |
+          tag="cuda12.5.0-$SHORT"
+          printf 'Image: `%s:cuda12.5.0-%s`\n\nCUDA 12.5.0 / sm_86 and sm_89. Includes Strata app UI and precompiled engine families.\n\nBuild passed model-free HTTP smoke. Real A40 or RTX 4060 inference is NOT verified by this workflow.\n' "$IMAGE" "$SHORT" > release-notes.md
+          gh release create "$tag" compose.yaml --title "Strata CUDA 12.5.0 ($SHORT)" --notes-file release-notes.md --target "$GITHUB_SHA"
