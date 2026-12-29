@@ -5,27 +5,175 @@
   </picture>
 </p>
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+<h1 align="center">Strata · CUDA 12.5.0</h1>
+<p align="center"><b>Self-hosted AI inference for NVIDIA A40 and RTX 4060.</b></p>
+<p align="center">One Docker container · multi-GPU inference · GPU + RAM memory tiers · web UI and API</p>
 
 <p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
+  <a href="#quick-start"><b>Quick start</b></a> ·
+  <a href="#dual-a40-and-qwen-flash-next">Dual A40 / QFN</a> ·
+  <a href="#model-engines">Engines</a> ·
+  <a href="#performance-and-monitoring">Performance</a> ·
+  <a href="#models">Models</a> · <a href="#documentation">Docs</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
+  <a href="https://github.com/uia-zyx/strata-cuda-12.5.0/actions/workflows/cuda125-compose.yml"><img src="https://github.com/uia-zyx/strata-cuda-12.5.0/actions/workflows/cuda125-compose.yml/badge.svg?branch=main" alt="CUDA 12.5 Docker CI"></a>
+  <a href="https://github.com/uia-zyx/strata-cuda-12.5.0/releases"><img src="https://img.shields.io/github/v/release/uia-zyx/strata-cuda-12.5.0?label=release&color=0ab887" alt="Fork releases"></a>
+  <img src="https://img.shields.io/badge/CUDA-12.5.0-76b900?logo=nvidia" alt="CUDA 12.5.0">
+  <img src="https://img.shields.io/badge/Architecture-sm__86%20%7C%20sm__89-334155" alt="Ampere and Ada">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/uia-zyx/strata-cuda-12.5.0" alt="MIT license"></a>
 </p>
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+This fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) targets Linux servers with **two NVIDIA A40 GPUs,
+approximately 250 GB of system RAM**, and desktop RTX 4060 cards. It keeps Strata's original model-specific memory
+planner and UI while building the supported CUDA engines with **CUDA Toolkit 12.5.0** inside Docker.
 
-> **CUDA 12.5.0 / dual NVIDIA A40 Docker edition (this fork).** Build the full engine + desktop-style web UI with `docker compose up -d --build`, then open [http://127.0.0.1:8791/#/models](http://127.0.0.1:8791/#/models). The Models screen opens with **zero models installed**, then downloads model/draft weights on demand. See [CUDA 12.5 Docker and Debian guide](docs/DOCKER_CUDA125.md), [portable offline image + volume](docs/DOCKER_CUDA125.md#move-to-another-computer-with-no-internet), [relevant fork review](docs/FORK_REVIEW_A40.md), and the [CI build](.github/workflows/cuda125-compose.yml). GPU inference on Debian 9/10 must be hardware-tested; a container cannot replace the host NVIDIA driver.
+> **По-русски:** сборка для 2×A40 и RTX 4060. Веса больших моделей могут оставаться в оперативной памяти,
+> а горячие эксперты — в VRAM. Выбор модели, GPU, параллельных запросов и параметров производительности — в веб-интерфейсе.
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+## Quick start
+
+Requirements: Linux x86-64, Docker Compose v2, NVIDIA Container Toolkit, compatible **host NVIDIA driver** and AVX2 CPU.
+Docker does not replace the host kernel driver. See the [Debian 9/10 compatibility notes](docs/DOCKER_CUDA125.md#debian-9--debian-10-caveat).
+
+```bash
+git clone https://github.com/uia-zyx/strata-cuda-12.5.0.git
+cd strata-cuda-12.5.0
+docker compose up -d --build
+```
+
+Open **[http://127.0.0.1:8791/#/models](http://127.0.0.1:8791/#/models)**. The application opens without installed models.
+Choose a model, quantization, GPU placement and optional drafter; download the files and start the model from the UI.
+For an A40-only source build, set `CUDA_ARCHITECTURES=86` in the Compose `.env`; the default `86;89` also builds for RTX 4060.
+
+If a matching published image is available, use `docker compose -f compose.release.yaml up -d` instead.
+The [releases](https://github.com/uia-zyx/strata-cuda-12.5.0/releases) and [package instructions](docs/DOCKER_CUDA125.md)
+describe the image and offline transfer.
+
+<p align="center">
+  <img src="docs/media/cuda125-runtime.svg" width="1000" alt="One CUDA 12.5 Docker image contains Strata web UI, API, launcher and model engines; persistent volume contains weights, settings and CUDA cache">
+  <br><sub>Architecture diagram · model files, settings and generated CUDA cache stay outside the image.</sub>
+</p>
+
+| What this fork provides | Implementation |
+| --- | --- |
+| Source-built CUDA 12.5.0 engines | Bundled local engine packages; no automatic CUDA 13 engine acquisition. |
+| Original memory profiles | Existing per-architecture placement, resource profiles, RAM/SSD tiers and KV cache policies retained. |
+| Multi-GPU routes | Verified peer access for supported transfer paths, with host-staging fallback. |
+| Per-model controls | GPU placement, concurrency, request queue, model reload, and engine environment overrides in the existing UI. |
+| Offline deployment | Export/import the image and persistent `strata-data` volume after downloading the models. |
+| Runtime compilation cache | CUDA lazy module loading and persistent `/data/cuda-cache`; no change to toolkit version. |
+
+## Dual A40 and Qwen Flash-Next
+
+**A model's file size is not its required VRAM.** Two A40s have a nominal 96 GB combined VRAM, not one
+96 GB allocation. Free VRAM on each card can be lower because of ECC, other applications and driver reservations.
+
+Qwen3.8-Flash-Next (QFN), Unsloth **UD-Q4_K_XL**, is a useful example: the four GGUF shards total about
+111 GB on disk, with 71.7 GiB of routed experts and roughly 27.5 GiB of token/PLE embeddings in host RAM.
+The original Q4 loader can keep the experts in RAM when there is adequate memory (see [Unsloth Q4](docs/UNSLOTH_Q4.md)).
+
+<p align="center">
+  <img src="docs/media/cuda125-hybrid-architecture.svg" width="1000" alt="QFN layer split across two A40 GPUs with peer transfers or host staging; RAM resident experts and embeddings; SSD fallback">
+  <br><sub>Hybrid placement, schematic — not a measured A40 run. Hot expert caches and host weights may overlap.</sub>
+</p>
+
+| Mode | When it is used | Where weights live |
+| --- | --- | --- |
+| Specialized all-cards split | Supported QFN tensor types, GPU architecture, context, drafting and every per-card memory check pass. | Routed experts distributed across both GPUs, embeddings and other host state in RAM. |
+| Normal layer split (GPU + RAM) | Specialized split is disabled, refuses or fails to start. | Both selected GPUs run their assigned layers; resident RAM experts and existing streamed/CPU expert routes supply the remainder. |
+| RAM budget / SSD-backed | The existing memory planner cannot retain all required host weights. | Hot experts in VRAM and available RAM, remaining experts read from the model files as necessary. |
+
+For the example Q4 pack, the specialized split estimates **44.85 GiB per GPU** (71.7 / 2 + 9 GiB), plus
+about **42.5 GiB free host RAM** including its safety margin. Free VRAM is checked per card, with an additional
+700 MiB reserve when reported by the driver. This is a conservative selection rule, not a guarantee of
+successful allocation for every context, sidecar or slot count. If either card cannot fit, keep the normal layer split.
+The hybrid route preserves the selected quantization; it does not silently choose a smaller model.
+
+### Recommended starting configuration
+
+1. In Models, choose **Qwen3.8-Flash-Next → Unsloth → UD-Q4_K_XL**.
+2. Select both A40s (Main + Helper for a single model). Use the existing **Auto** memory mode and **Full performance**
+   resource profile; keep enough free RAM in the container. Avoid the disk-only expert mode if RAM is sufficient.
+3. Start with one active request slot and a 32K context; then compare C4/C8 and larger contexts on the actual server.
+4. In the model's **Performance & .env** tab, choose `STRATA_SPLIT_ENGINE=auto` or `0` for the normal layer-split
+   GPU+RAM path. `1` requests the specialized engine but still must pass its fit checks. Save and reload.
+   A server-wide explicit `0` or `1` takes precedence; the Compose default `auto` permits per-model overrides.
+5. For supported paths try `STRATA_CUDA_P2P=1`; the engine checks the actual pair before using direct copies.
+   It keeps the original host route when verification fails.
+
+See [QFN split engine](docs/SPLIT_ENGINE.md), [multi-GPU tuning](docs/MULTI_GPU.md) and
+[the A40 fork survey](docs/FORK_REVIEW_A40.md).
+
+## Model engines
+
+The Docker image compiles the main Strata engine, vision, and the supported Hy4, Inkling, Ling32, NemoChonk,
+Glimmer, DeepSeek V4.1 and A40 specialized split engines (build options in `compose.yaml`).
+The table describes **implemented transport paths**, not proof of performance on every quantization and GPU.
+
+| Architecture / engine | Multi-GPU CUDA path |
+| --- | --- |
+| QFN / shared Strata | Layer hand-off, peer expert copies and eligible prompt transfers; optional direct prompt helper. |
+| QFN specialized split | Verified peer DMA for eligible two-card overlapped prompt sums; other exchanges retain HOSTRING. |
+| Glimmer | Verified residual and tap routes; CPU/GPU FFN tiers retained. |
+| NemoChonk | Existing layer hand-off and peer expert-copy paths. |
+| Qwen3.6 / Ornith | Existing peer activation copy. |
+| Hy4 | Optional peer expert cache, with original RAM tiers retained. |
+| Inkling | Existing stage and dual-expert direct-transfer paths. |
+| Ling32 | Optional bounded read-only peer mirror for expert prefetch. |
+| DeepSeek V4.1 | Selected serial/threaded hand-offs and serial compressed-KV replication; unsupported routes still stage. |
+
+P2P avoids the extra GPU→host→GPU round trip for eligible transfers, reducing host memory traffic and sometimes
+improving overlap. It does **not** make PCIe faster, pool GPU allocations into a single device, or eliminate CPU/RAM
+access when weights overflow. The gain depends on topology, transfer size, batching, and the share of inference spent
+on communication. [Full per-engine scope and fallback rules](docs/MULTI_GPU.md#cuda-125-source-image-rtx-4060-and-dual-a40).
+
+## Performance and monitoring
+
+In the existing Models interface, open **Performance, concurrency & .env** for a prepared model.
+
+- Choose C1, C4 or C8 starting profiles for dual A40/QFN; ordinary QFN batches support up to eight requested slots.
+  Connected API users are not the same as active slots; excess requests wait in the queue.
+- Configure request admission and timeout, CUDA P2P, module loading, stream connections, JIT cache budget
+  and supported experimental prompt options. Keep the existing memory profile unless intentionally changing it.
+- Save and reload an individual idle instance. Other running model instances are retained.
+- Compare first-token latency, prefill, decode throughput, queue latency, memory and PCIe traffic.
+  Do not enable all experimental switches together or assume higher GPU utilization means higher throughput.
+
+<p align="center">
+  <img src="docs/media/app-chat.png" width="900" alt="Existing Strata desktop UI with a chat and live code preview">
+  <br><sub>Existing Strata interface (upstream screenshot; not a new A40 benchmark or a screenshot of the new settings panel).</sub>
+</p>
+
+```bash
+nvidia-smi topo -m
+nvidia-smi dmon -s pucmt -d 1
+docker compose stats
+docker compose logs -f strata
+```
+
+**Validation:** the CUDA 12.5 Docker image compiled successfully on the [previous CI run](https://github.com/uia-zyx/strata-cuda-12.5.0/actions/runs/52563741095).
+See [Actions](https://github.com/uia-zyx/strata-cuda-12.5.0/actions) for the status of the latest commit.
+A successful compilation is not a real-model or physical-A40 benchmark. Real QFN Q4 inference, multi-user throughput,
+long-context memory limits and hardware P2P must be measured on the server; no speedup is promised here.
+
+## Documentation
+
+| Guide | Purpose |
+| --- | --- |
+| [Docker CUDA 12.5](docs/DOCKER_CUDA125.md) | Source/release image, host driver compatibility, offline image and volume export. |
+| [Multi-GPU](docs/MULTI_GPU.md) | PCIe/P2P semantics, topology, flags, benchmarks and model-specific limitations. |
+| [Unsloth Q4](docs/UNSLOTH_Q4.md) | Quantization, RAM budget and model weights. |
+| [Specialized split engine](docs/SPLIT_ENGINE.md) | Supported GPU/quantization modes and selection rules. |
+| [A40 fork survey](docs/FORK_REVIEW_A40.md) | Related forks, integration rationale and benchmark plan. |
+| [Engine reference](docs/DETAILS.md) | Original memory, API, speed controls and measured results. |
+
+**Upstream Strata** is MIT-licensed. The model catalog, screenshots and original desktop/terminal install instructions
+below are from Strata; the CUDA 12.5 Docker instructions above are specific to this fork. Individual upstream model/backend
+availability is not proof of support in this Docker image.
+
+<p align="center"><sub><a href="https://github.com/sponsors/Niko1221">Sponsor original Strata</a> · <a href="https://buymeacoffee.com/strataengine">Buy the original authors a coffee</a> · Upstream documentation: <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
 
 ## Models
 
@@ -169,6 +317,8 @@ SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB.
 Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
 
 ## Install
+
+The following are the **upstream desktop and terminal** options. For the CUDA 12.5 fork, use [Docker](#quick-start) instead; the upstream installer can acquire a different CUDA engine.
 
 <a id="option-a-the-strata-app"></a>
 

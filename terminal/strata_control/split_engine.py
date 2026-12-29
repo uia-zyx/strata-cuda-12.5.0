@@ -433,19 +433,27 @@ def _flag(args: list, name: str) -> str | None:
 
 
 def mode(cfg: dict, environ: dict | None = None) -> str:
-    """"auto" (the default), "on" or "off". The run config's "split_engine" (true/false or the word; `strata launch --split-engine X` writes it)
-    and, over it, STRATA_SPLIT_ENGINE in the environment (testers). Anything it does not know is auto."""
+    """Choose the all-cards engine policy. An explicit process-level on/off wins.
+    Docker's default "auto" (or an unset variable) leaves the saved model's env
+    override and CLI/run-config choice available. Unknown values mean auto."""
     import os
 
+    def normalize(raw):
+        if raw is True:
+            return "on"
+        if raw is False:
+            return "off"
+        return {"on": "on", "1": "on", "true": "on", "yes": "on", "off": "off", "0": "off", "false": "off", "no": "off"}.get(str(raw).strip().lower(), "auto")
+
     env = environ if environ is not None else os.environ
-    raw = env.get("STRATA_SPLIT_ENGINE")
-    if raw is None or not str(raw).strip():
-        raw = cfg.get("split_engine")
-    if raw is True:
-        return "on"
-    if raw is False:
-        return "off"
-    return {"on": "on", "1": "on", "true": "on", "yes": "on", "off": "off", "0": "off", "false": "off", "no": "off"}.get(str(raw).strip().lower(), "auto")
+    global_mode = normalize(env.get("STRATA_SPLIT_ENGINE"))
+    if global_mode != "auto":
+        return global_mode
+    model_env = cfg.get("env")
+    raw = model_env.get("STRATA_SPLIT_ENGINE") if isinstance(model_env, dict) else None
+    if raw is not None and str(raw).strip():
+        return normalize(raw)
+    return normalize(cfg.get("split_engine"))
 
 
 def wanted(cfg: dict, environ: dict | None = None) -> bool:

@@ -37,6 +37,28 @@ A40 and RTX 4060 keep `86;89`. The user can set more CUDA architecture
 numbers, provided CUDA 12.5 supports them. Do not select sm_120 (Blackwell)
 with CUDA 12.5.
 
+## Qwen Flash-Next Q4 on dual A40 with large system RAM
+
+Choose the Unsloth UD-Q4_K_XL version and both cards in Models. Keep the existing
+memory/resource profile and use Auto for the expert memory mode. In the model's
+Performance & .env tab, set `STRATA_SPLIT_ENGINE=0` to explicitly keep the
+normal two-card layer split with RAM-resident experts; `auto` tries the
+specialized split only when its per-card and host-memory fit checks pass.
+`1` requests the specialized path but cannot override those checks. The
+Compose default `auto` allows saved per-model overrides. An explicit process
+environment on/off is a server-wide override.
+
+The 111 GB GGUF set need not all be in VRAM. For Q4, the original loader can
+retain experts in RAM if the available memory budget allows it; it keeps hot
+experts on GPUs and uses its existing CPU, transfer and SSD fallback paths.
+An A40's usable memory can be less than the nominal 48 GB. The all-cards split
+requires about 44.85 GiB per card for the example Q4 pack, plus the reserve;
+on refusal the normal run configuration is preserved. The specialized path
+places routed experts in VRAM, not all tensors (the embedding table stays in
+RAM). A container memory cap is a separate constraint from the server's
+installed RAM. See [Q4 memory modes](UNSLOTH_Q4.md#what-setup-does) and
+[multi-GPU tuning](MULTI_GPU.md).
+
 ## Debian 9 / Debian 10 caveat
 
 The container's Ubuntu 22.04 build stage and Ubuntu 24.04 runtime userspace

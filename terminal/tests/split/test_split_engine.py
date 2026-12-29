@@ -77,6 +77,27 @@ class Rule(unittest.TestCase):
         self.assertFalse(decide(cards=cards(2, vram_mib=40960)).use_split)    # 71.7 / 2 + 9 = 44.9 GiB needed
         self.assertTrue(decide(cards=cards(2, vram_mib=46000)).use_split)
 
+    def test_dual_a40_uses_each_cards_free_memory_not_total_vram(self):
+        # The Q4 set is larger than two A40s' combined VRAM on disk,
+        # but the routed weights can fit when both cards have room.
+        a40 = dict(name="NVIDIA A40", vram_mib=46068, free_mib=46068)
+        # Some systems expose less usable memory than the nominal 48 GB.
+        d = decide(cards=cards(2, **a40), ram_total_gib=250, ram_available_gib=230)
+        self.assertAlmostEqual(d.need_vram_gib, 44.85, places=2)
+        self.assertFalse(d.use_split)  # 46068 - 700 MiB is below the estimate
+        a40["vram_mib"] = a40["free_mib"] = 49140
+        d = decide(cards=cards(2, **a40), ram_total_gib=250, ram_available_gib=230)
+        self.assertTrue(d.use_split, d.reasons)
+        busy = cards(2, **a40)
+        busy[1].free_mib = 40960
+        d = decide(cards=busy, ram_total_gib=250, ram_available_gib=230)
+        self.assertFalse(d.use_split)
+        self.assertIn("do not fit", d.line)
+        larger = udq4(routed_bytes=100 * GIB)
+        d = decide(cards=cards(2, **a40), model=larger, ram_total_gib=250, ram_available_gib=230)
+        self.assertFalse(d.use_split)
+        self.assertIn("do not fit", d.line)
+
     def test_ram_that_stays_must_be_free(self):
         self.assertTrue(decide(ram_available_gib=52).use_split)          # 27.5 + 3 + 4 + 8 spare = 42.5
         d = decide(ram_available_gib=30)
@@ -236,6 +257,41 @@ class Apply(unittest.TestCase):
         self.assertEqual(S.mode({"split_engine": "off"}, {"STRATA_SPLIT_ENGINE": ""}), "off")      # an empty variable is no variable
         self.assertTrue(S.wanted({}, {}))
         self.assertFalse(S.wanted({"split_engine": "off"}, {}))
+
+    def test_docker_auto_respects_saved_model_policy(self):
+        env = {"STRATA_SPLIT_ENGINE": "auto"}
+        cfg = {"env": {"STRATA_SPLIT_ENGINE": "0"}, "split_engine": "on"}
+        self.assertEqual(S.mode(cfg, env), "off")
+        self.assertFalse(S.wanted(cfg, env))
+        self.assertEqual(S.mode(cfg, {"STRATA_SPLIT_ENGINE": "1"}), "on")
+        self.assertEqual(S.mode({"split_engine": "off"}, env), "off")
+        self.assertEqual(S.mode({"env": {"STRATA_SPLIT_ENGINE": "auto"}, "split_engine": "off"}, env), "auto")
+        self.assertEqual(S.mode({"env": {"STRATA_SPLIT_ENGINE": ""}, "split_engine": "off"}, env), "off")
+
+    def test_dual_a40_overflow_preserves_layer_split_and_resident_budget(self):
+        import copy
+        import tempfile
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"STRATA_SPLIT_ENGINE": "auto"}):
+            for policy in ("auto", "1", "0"):
+                cfg = self.cfg(tmp)
+                cfg["env"] = {"STRATA_SPLIT_ENGINE": policy, "STRATA_CUDA_P2P": "1"}
+                cfg["args"] += ["--resident-budget-gib", "96"]
+                cfg["parallel"] = 4
+                before = copy.deepcopy(cfg)
+                a40 = cards(2, name="NVIDIA A40", free_mib=49140)
+                a40[1].free_mib = 40960
+                d = S.apply_to_config(cfg, exe_for_cards=lambda n, cc=None: "/e/strata-split-2",
+                                      system="linux", probe=lambda idx: a40,
+                                      ram=lambda: (250, 230), scan=lambda path: udq4())
+                self.assertFalse(d.use_split)
+                self.assertEqual(cfg, before)
+                native = Path(tmp) / "model.gguf"
+                native.touch()
+                self.assertFalse(S.expected(cfg, native=str(native), scan=lambda path: udq4(),
+                                            probe=lambda idx: a40, ram=lambda: (250, 230), system="linux"))
+                self.assertIn("turned off" if policy == "0" else "do not fit", d.line)
 
     def test_auto_uses_the_split_where_it_is_supported_and_says_nothing_otherwise(self):
         import copy

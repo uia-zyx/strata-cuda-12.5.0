@@ -178,6 +178,7 @@ export function NativeSettings({ model }: {
         {name:'STRATA_ADMIT_MAX_WAIT_S',label:'Long-request aging (seconds)',hint:'Applies when short-first admission is enabled.',choices:['5','10','20','30','60']},
         {name:'CUDA_CACHE_MAXSIZE',label:'CUDA JIT disk cache (bytes)',hint:'Size limit only. The existing Docker cache volume and CUDA version are unchanged.',choices:['268435456','536870912','1073741824','2147483648','4294967296']},
         ...(qfn ? [
+            {name:'STRATA_SPLIT_ENGINE',label:'QFN memory placement',hint:'Auto checks both GPUs. 0 keeps GPU + RAM layer split. 1 requests all-expert GPU split only if it fits. A forced Docker setting wins.',choices:['auto',off,on]},
             {name:'STRATA_PREFILL_HELP',label:'Idle GPU prompt helper (experimental)',hint:'Lends the idle split stage to the active stage for eligible streamed experts; may change rounding.',choices:[on,off]},
             {name:'STRATA_PREFILL_HELP_P2P',label:'Direct P2P for prompt helper (experimental)',hint:'Requires verified P2P and the prompt helper. Falls back to mapped host memory; benchmark before use.',choices:[on,off]},
             {name:'STRATA_PREFILL_HELP_FRAC',label:'Prompt helper share',hint:'Inherit uses the engine’s adaptive share. Fixed shares can slow long prompts.',choices:['0','0.2','0.3','0.4','0.5']},
