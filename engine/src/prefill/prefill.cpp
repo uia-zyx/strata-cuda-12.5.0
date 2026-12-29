@@ -4021,7 +4021,16 @@ bool Prefill::set_stage_helper(Prefill* helper, std::string& err) {
     auto pp = std::make_unique<PeerPrefill>();
     pp->peer = nullptr;   // stream-only: it holds no experts, it streams a share of this stage's
     pp->compact = true;
-    pp->p2p = false;      // the mapped host route, whether or not the cards could reach each other (measured there)
+    pp->p2p = false;      // preserve the measured mapped-host route unless explicitly requested
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+    // The borrowed stage already owns all result/activation buffers. Reuse the compact peer transfer
+    // path only after the same bidirectional data/topology probe as the normal split; failure keeps
+    // mapped host staging. Separate opt-in: P2P copies may contend with the streamed expert ring.
+    const char* direct_help = std::getenv("STRATA_PREFILL_HELP_P2P");
+    if (direct_help && std::strcmp(direct_help, "1") == 0 &&
+        strata::mgpu::cuda_peer::policy() == strata::mgpu::cuda_peer::Policy::verified)
+        pp->p2p = strata::mgpu::cuda_peer::enable_verified_pair(m.device, h.device, "strata prefill helper");
+#endif
     pp->out_pipe = true;
     bool ok;
     {
@@ -8444,7 +8453,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         // pf_wmma: this layer's groups on the FP16 tensor-core tiles (single GPU or P2P peer with compact buffers, native pack, supported down format)
                         const bool wmma_l = use_mmq && pf_wmma() && !fused_l &&
-                                            (on_peer.empty() || (m.pp && m.pp->p2p && m.pp->compact && !had_gu && !had_d)) &&
+                                            (on_peer.empty() || (m.pp && m.pp->peer && m.pp->p2p && m.pp->compact && !had_gu && !had_d)) &&
                                             lay.native && wmma_down_type(mmq_dt, kFF) && !lay.fmt[(size_t) l].tail_off &&
                                             strata::kernels::iq_row_bytes(mmq_gt, N) > 0;
                         if (use_mmq && mmq_plan().wmma_only[(size_t) l] && !wmma_l) {

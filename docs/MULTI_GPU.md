@@ -439,3 +439,46 @@ cold 19.9K prompt; one run per arm (community report #1447, not repeated here).
 | `--pipeline-windows 2` | 136.7 | 2,097 |
 | `STRATA_PF_FUSED=1` | 137.2 | 1,913 |
 | pipeline-windows 2 + async + lag 2 + rotate + pf_fused | 142.0 | 2,302 |
+
+
+### QFN: borrowed-stage direct P2P (experimental, CUDA 12.5)
+
+For Qwen3.8-Flash-Next layer splits, `STRATA_PREFILL_HELP=1` permits an idle
+stage to stream a share of the other stage's prompt experts. The existing
+helper intentionally uses mapped host staging. With both
+`STRATA_CUDA_P2P=1` and `STRATA_PREFILL_HELP_P2P=1`, the compact helper can
+instead exchange activations and result rows directly between the cards,
+after the shared bidirectional topology/data probe succeeds. Probe failure
+retains the mapped-host path. Compute grouping is unchanged (the helper
+remains MMQ-only); the usual per-layer events protect borrowed buffers.
+Do not enable on production hardware without comparing prompt lengths, decode
+and concurrent requests. It is not a new quantization or a guarantee of
+speedup: the stream-only helper itself can change rounding, and copy-engine
+contention can outweigh the avoided host round trip.
+
+For dual A40 PCIe, compare C1/C2/C4/C8, multiple input lengths and both
+directions of the peer link. Prefer one replica per card when the entire
+working set fits and aggregate throughput matters; choose a split when it
+does not. Keep the existing RAM/VRAM placement planner.
+
+### Fork audit for dual A40
+
+The Xeno fork's borrowed idle-stage prompt idea is useful when QFN experts
+stream from RAM; the equivalent helper in this tree is now configurable in
+the UI, together with the separate verified direct-transfer experiment.
+StrataPool's session-affine request placement is useful when a full replica
+fits on each card; it solves load distribution rather than P2P. Basalt's
+per-expert balancing and independent batch windows are directions to measure
+against the existing peer-expert and pipeline paths, not code imported from
+another engine. Adamant targets a newer CUDA toolchain; do not introduce
+its CUDA 13 binary dependencies into this CUDA 12.5 image. Strata-V100 is
+aimed at a different SM generation. None of their reported speedups are
+measurements on this server's two A40s.
+
+The transfer-only ideal for sequential host staging of N bytes is
+`2*N/B` rather than direct `N/B` at equal effective link rate B. Pinned
+staging can overlap transfers and P2P may have a lower effective rate, so
+this is not a twofold generation-speed prediction. A40's PCIe 4.0 x16
+link is nominally 64 GB/s bidirectional; the topology may be narrower.
+Compare measured peer bandwidth, host bandwidth, TTFT, and aggregate
+tokens/s rather than inferring throughput from GPU utilisation alone.

@@ -70666,6 +70666,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PREFILL_HELP_P2P",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 4029,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MULTI_GPU.md:449"
+   ],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "CUDA only: with STRATA_CUDA_P2P=1 and STRATA_PREFILL_HELP=1, a verified pair can use direct compact peer DMA instead of mapped-host staging. Preserves MMQ helper compute grouping. Defaults off; benchmark on target hardware.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PREFILL_HOST_PLAN",
    "backends": [
     "cuda-hip"
