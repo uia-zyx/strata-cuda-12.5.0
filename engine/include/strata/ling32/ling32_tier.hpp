@@ -27,6 +27,7 @@ struct TierStats {
     uint64_t passes_extra = 0;      // extra passes: layers that did not fit the slots / ring at once
     // bytes
     uint64_t b_h2d_prefetch = 0, b_h2d_demand = 0, b_zc = 0, b_ssd_prefetch = 0, b_ssd_demand = 0, b_vram_prefix = 0;
+    uint64_t b_peer_prefetch = 0, b_peer_demand = 0, miss_stage_peer = 0, pf_issued_peer = 0;
     // prefetch
     uint64_t pf_requests = 0, pf_stale = 0, pf_issued_h2d = 0, pf_issued_ssd = 0, pf_skipped_resident = 0, pf_no_slot = 0, pf_evicted_unused = 0, pf_promoted = 0;
     // time the compute thread spent in the store

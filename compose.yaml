@@ -53,6 +53,8 @@ services:
       # One experimental switch for CUDA engines with a peer transfer path:
       # auto = original per-family behavior; 1 = verified direct where safe; 0 = staged where supported.
       STRATA_CUDA_P2P: "${STRATA_CUDA_P2P:-auto}"
+      # Optional Ling32 warm mirror: local peer CUDA ordinal:MiB, e.g. 1:8192.
+      STRATA_L32_PEER_CACHE: "${STRATA_L32_PEER_CACHE:-}"
       # Optional dual-GPU Glimmer peer residual experiment: 0 requests direct peer copies if supported.
       # auto keeps the existing residual staging path; 1 forces pinned host transfers.
       GLIMMER_TAP_PINNED: "${GLIMMER_TAP_PINNED:-auto}"

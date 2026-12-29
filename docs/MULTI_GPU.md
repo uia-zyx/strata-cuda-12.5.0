@@ -33,9 +33,24 @@ to try this option; P2P is not guaranteed on PCIe.
 | Hy4 | With a configured peer GPU and `STRATA_CUDA_P2P=1`, the verified peer VRAM pool now caches evicted immutable experts and serves the three weight planes directly into their primary slots during decode. File-backed and exclusive (pinned or pageable) RAM tiers are supported; the RAM complement is retained for CPU experts. Prompt and actual layer-split schedules remain unchanged. |
 | Inkling | The CUDA runner's existing layer-stage and dual-expert direct transfer paths use the shared pair check. Forced pinned staging takes precedence. The alternative host-driven expert schedule is unchanged. |
 | FNX specialized HOSTRING build | Two-card overlapped CUDA prompt sums use verified peer DMA and cross-device events (the existing f16 reduce-scatter/gather arithmetic and buffers). Decode, attention exchanges, hyper-connection swaps, explicit specialized prompt transports and builds with more cards retain HOSTRING. |
-| Ling32 and other single-device paths | No peer copy to optimize. Use independent replicas for requests when the model fits. |
+| Ling32 | With an explicit `STRATA_L32_PEER_CACHE` budget, a read-only mirror of part of the RAM expert tier supplies direct peer DMA for staged demand, predictor and full-span prefetch copies in Mode B/C. Compute stays on the primary; existing RAM, SSD, MTP and zero-copy routes are retained. |
+| Other single-device paths | No peer copy to optimize. Use independent replicas for requests when the model fits. |
 
 A CUDA test build includes `cuda_peer_handoff_gpu_test` (it checks both directions, repeated DMA and event reuse; skips if a verified two-device link is unavailable). Run it with `ctest -R cuda_peer_handoff_gpu_test --output-on-failure` in the CUDA build directory. The CPU-only `peer_handoff_epoch_test` checks the submission handshake, timeouts, failure propagation and sequence wraparound.
+
+For Ling32 on an otherwise unused second A40, set `STRATA_CUDA_P2P=1` and
+`STRATA_L32_PEER_CACHE=1:8192` (local CUDA ordinal 1, at most 8192 MiB).
+Select primary CUDA device 0, and do not start a competing model on the peer.
+The cache is limited to the original RAM prefix, the requested budget and
+available peer VRAM minus 2 GiB. Allocation or topology refusal leaves the
+original tiers in use. The primary planner and RAM budget are unchanged; the
+mirror is extra peer VRAM, not pooled memory. Prefill or decode can use it
+when a staged expert is still in the RAM tier; zero-copy and CPU-executed
+experts are not forced into staging. No MTP sidecar or SSD bytes are mirrored.
+The same immutable data can be read by both the prefetch and demand streams;
+the destination slot's existing event gates its use. The log reports peer
+bytes separately from H2D bytes. Run `ctest -R ling32_peer_warm_cache`
+in a test build for the CPU mock and (with CUDA) the two-device byte test.
 
 This is an experimental cross-family option, not a measured acceleration. Do not expect every architecture to have
 the same compute graph. Compare the same quant, context and workload before keeping it enabled. 

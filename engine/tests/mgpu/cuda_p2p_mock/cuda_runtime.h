@@ -7,7 +7,7 @@
 #include <unordered_map>
 #include <functional>
 #include <vector>
-enum cudaError_t { cudaSuccess, cudaErrorPeerAccessAlreadyEnabled, cudaErrorUnknown };
+enum cudaError_t { cudaSuccess, cudaErrorPeerAccessAlreadyEnabled, cudaErrorUnknown, cudaErrorInvalidValue };
 enum cudaMemcpyKind { cudaMemcpyHostToDevice, cudaMemcpyDeviceToHost, cudaMemcpyDeviceToDevice };
 enum cudaDeviceP2PAttr { cudaDevP2PAttrNativeAtomicSupported };
 struct MockStream {

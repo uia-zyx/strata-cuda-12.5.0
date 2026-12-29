@@ -48342,6 +48342,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_PEER_CACHE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 700,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MULTI_GPU.md:36"
+   ],
+   "first_commit": "",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-29",
+   "status": "opt-in",
+   "owner": "L32",
+   "note": "CUDA only. DEVICE:MiB explicitly requests an extra read-only RAM-tier mirror on an otherwise reserved peer GPU; requires STRATA_CUDA_P2P=1. Clamped to warm prefix, budget, and free VRAM minus 2 GiB. Existing primary memory plan remains unchanged.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_PF_COV",
    "backends": [
     "cuda-hip"

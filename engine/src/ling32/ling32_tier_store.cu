@@ -29,6 +29,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include "ling32_peer_warm_cache.hpp"
 #if defined(STRATA_USE_SYCL)
 #include <unordered_map>
 #endif
@@ -313,11 +314,41 @@ struct ExpertStore::Impl {
     int* h_ridx = nullptr;           // pinned
     cudaStream_t pf = nullptr;
     uint64_t gpu_alloc = 0, pinned_alloc = 0;
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+    PeerWarmCache peer_warm;
+#endif
 #if defined(STRATA_USE_SYCL)
     SyDirectFile df;
 #else
     platform::DirectFile df;
 #endif
+
+    // The peer mirror is read-only and keyed by original Section 4 offsets,
+    // never by adaptive RAM slot addresses. The sidecar overlaps the model's
+    // file offset space, so reject it explicitly.
+    struct PeerCopy { void* dst; uint64_t relative, bytes; };
+    bool queue_peer(std::vector<PeerCopy>& list, int gi, uint64_t off,
+                    uint64_t bytes, void* dst) const {
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        if (gi >= 0 && gi < n_gi && off >= vp && peer_warm.contains(off - vp, bytes)) {
+            list.push_back({dst, off - vp, bytes});
+            return true;
+        }
+#else
+        (void)list; (void)gi; (void)off; (void)bytes; (void)dst;
+#endif
+        return false;
+    }
+    void submit_peer(const std::vector<PeerCopy>& list, cudaStream_t stream) const {
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        for (const auto& c : list) {
+            const cudaError_t e = peer_warm.copy(c.dst, c.relative, c.bytes, stream);
+            if (e != cudaSuccess) fatal(std::string("peer warm copy: ") + cudaGetErrorString(e));
+        }
+#else
+        (void)list; (void)stream;
+#endif
+    }
 
     // state (mu)
     std::mutex mu;
@@ -664,6 +695,18 @@ struct ExpertStore::Impl {
         if (mtp_in) host.write(rp_file, m.mtp.h_sec4, mtp_host_bytes);
 #else
         if (mtp_in) std::memcpy(host + rp_file, m.mtp.h_sec4, static_cast<size_t>(mtp_host_bytes));
+#endif
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        if (const char* v = std::getenv("STRATA_L32_PEER_CACHE"); v && *v) {
+            if (!dyn.empty() && rp_file && peer_warm.init(so.device, PeerWarmConfig::parse(v),
+                    host, rp_file, size_t{2} << 30)) {
+                std::fprintf(stderr, "tier store: Ling32 peer warm cache CUDA%d %.2f GiB (RAM retained)\n",
+                             peer_warm.device(), peer_warm.bytes() / 1073741824.0);
+            } else {
+                std::fprintf(stderr, "tier store: Ling32 peer warm cache unavailable; using existing RAM/file tiers\n");
+            }
+            if (!cu(cudaSetDevice(so.device), "restore primary after peer cache", err)) return false;
+        }
 #endif
         adapt_on = so.zero_copy && so.adaptive_default && rp > 0;   // default: on where the RAM tier is read in place (the Windows iGPU); STRATA_L32_ADAPT=0 / 1 overrides
         if (const char* e = std::getenv("STRATA_L32_ADAPT")) adapt_on = e[0] == '1' && rp > 0;
@@ -1057,6 +1100,14 @@ struct ExpertStore::Impl {
         stop = true;
         df.wake();
         if (worker.joinable()) worker.join();
+#if STRATA_MGPU_CUDA_P2P_RUNTIME
+        if (peer_warm.bytes()) {
+            if (cudaSetDevice(so.device) != cudaSuccess ||
+                cudaDeviceSynchronize() != cudaSuccess)
+                fatal("cannot drain primary before releasing peer warm cache");
+            peer_warm.release();
+        }
+#endif
         cudaDeviceSynchronize();
         if (pf) cudaStreamDestroy(pf);
         for (auto& d : dyn) if (d.ev) cudaEventDestroy(d.ev);
@@ -1795,6 +1846,7 @@ struct ExpertStore::Impl {
         std::vector<void*> dsts;
         std::vector<const void*> srcs;
         std::vector<size_t> sizes;
+        std::vector<PeerCopy> peer_copies;
         std::vector<int> wait_rings;
         std::vector<cudaEvent_t> waits;
         // A later pass may reuse the ring slots of an earlier one.  An SSD read into a slot is NOT ordered with the compute stream (it is a host-side DMA), so the kernels
@@ -1829,6 +1881,12 @@ struct ExpertStore::Impl {
                 dyn_of[static_cast<size_t>(it.gi)] = ds;
                 it.dslot = ds;
                 it.ptr = dyn_ptr(ds);
+                if (it.src_host && queue_peer(peer_copies, it.gi, it.off, it.bytes, dyn_ptr(ds))) {
+                    ++S.miss_stage_peer;
+                    S.b_peer_demand += it.bytes;
+                    mem.push_back(ii);
+                    continue;
+                }
                 if (it.src_host) {
                     ++S.miss_stage_host;
                     srcs.push_back(it.hptr);
@@ -1878,6 +1936,7 @@ struct ExpertStore::Impl {
             for (int k = 0; k < ncpu; ++k) cudaMemcpyAsync(cpu_stub + static_cast<size_t>(k) * slot_bytes, cpu_it[k].src, static_cast<size_t>(2) * Im, cudaMemcpyHostToDevice, st);
         for (cudaEvent_t ev : waits) cudaStreamWaitEvent(st, ev, 0);
         S.wait_event_s += now_s() - w1;
+        submit_peer(peer_copies, st);
         if (!dsts.empty()) {
             const cudaError_t e = core::copy_blobs(dsts.data(), srcs.data(), sizes.data(), dsts.size(), st, core::dma_batch_mode());
             if (e != cudaSuccess) fatal(std::string("staging copy: ") + cudaGetErrorString(e));
@@ -2067,6 +2126,7 @@ struct ExpertStore::Impl {
         std::vector<void*> dsts;
         std::vector<const void*> srcs;
         std::vector<size_t> sizes;
+        std::vector<PeerCopy> peer_copies;
         std::vector<int> slots;
         std::vector<std::pair<int, int>> reads;
         {
@@ -2080,19 +2140,25 @@ struct ExpertStore::Impl {
                 const uint64_t off = ed[static_cast<size_t>(gi)].off, bytes = ed[static_cast<size_t>(gi)].body_bytes;
                 if (off + bytes <= vp) { ++S.pf_skipped_resident; continue; }
                 if (dyn_of[static_cast<size_t>(gi)] >= 0) { ++S.pf_skipped_resident; continue; }
-                const bool in_host = in_warm(gi);
+                const int rsl_h = (rp > 0 && !ram_slot_of.empty()) ? ram_slot_of[static_cast<size_t>(gi)] : -1;
+                const bool in_host = rsl_h >= 0;
                 if (in_host) {
                     const int ds = alloc_dyn(false, 0, nullptr, bytes, r.evict_below);
                     if (ds < 0) { ++S.pf_no_slot; break; }
                     Dyn& d = dyn[static_cast<size_t>(ds)];
                     d.gi = gi; d.state = 1; d.pf = true; d.used = false; d.ev_valid = false; d.tag = 0; d.pass_used = 0; d.fwd = r.fwd; d.layer = r.il;
                     dyn_of[static_cast<size_t>(gi)] = ds;
-                    dsts.push_back(dyn_ptr(ds));
-                    srcs.push_back(host + (off - vp));
-                    sizes.push_back(bytes);
+                    if (queue_peer(peer_copies, gi, off, bytes, dyn_ptr(ds))) {
+                        S.b_peer_prefetch += bytes;
+                        ++S.pf_issued_peer;
+                    } else {
+                        dsts.push_back(dyn_ptr(ds));
+                        srcs.push_back(host + rslots[static_cast<size_t>(rsl_h)].host_off);
+                        sizes.push_back(bytes);
+                        S.b_h2d_prefetch += bytes;
+                        ++S.pf_issued_h2d;
+                    }
                     slots.push_back(ds);
-                    S.b_h2d_prefetch += bytes;
-                    ++S.pf_issued_h2d;
                 } else {
                     if (ring_of[static_cast<size_t>(gi)] >= 0) { ++S.pf_skipped_resident; continue; }
                     if (ring.empty() || pf_nossd || rd_dem > 0) continue;
@@ -2107,10 +2173,17 @@ struct ExpertStore::Impl {
                 }
             }
         }
+        submit_peer(peer_copies, pf);
         if (!dsts.empty()) {
             const cudaError_t e = core::copy_blobs(dsts.data(), srcs.data(), sizes.data(), dsts.size(), pf, core::dma_batch_mode());
             if (e != cudaSuccess) fatal(std::string("span prefetch copy: ") + cudaGetErrorString(e));
-            for (int s : slots) cudaEventRecord(dyn[static_cast<size_t>(s)].ev, pf);
+        }
+        // Publish the slot event even when the entire batch was peer DMA.
+        if (!slots.empty()) {
+            for (int s : slots) {
+                if (cudaEventRecord(dyn[static_cast<size_t>(s)].ev, pf) != cudaSuccess)
+                    fatal("prefetch slot event");
+            }
             {
                 std::lock_guard<std::mutex> lk(mu);
                 for (int s : slots) { dyn[static_cast<size_t>(s)].ev_valid = true; dyn[static_cast<size_t>(s)].state = 2; }
@@ -2149,6 +2222,7 @@ struct ExpertStore::Impl {
         std::vector<void*> dsts;
         std::vector<const void*> srcs;
         std::vector<size_t> sizes;
+        std::vector<PeerCopy> peer_copies;
         std::vector<int> slots;
         std::vector<std::pair<int, int>> reads;   // ring slot, gi
         {
@@ -2184,12 +2258,17 @@ struct ExpertStore::Impl {
                     Dyn& d = dyn[static_cast<size_t>(ds)];
                     d.gi = gi; d.state = 1; d.pf = true; d.used = false; d.ev_valid = false; d.tag = 0; d.pass_used = 0; d.fwd = r.fwd; d.layer = r.il;
                     dyn_of[static_cast<size_t>(gi)] = ds;
-                    dsts.push_back(dyn_ptr(ds));
-                    srcs.push_back(host + rslots[static_cast<size_t>(rsl_h)].host_off);
-                    sizes.push_back(bytes);
+                    if (queue_peer(peer_copies, gi, off, bytes, dyn_ptr(ds))) {
+                        S.b_peer_prefetch += bytes;
+                        ++S.pf_issued_peer;
+                    } else {
+                        dsts.push_back(dyn_ptr(ds));
+                        srcs.push_back(host + rslots[static_cast<size_t>(rsl_h)].host_off);
+                        sizes.push_back(bytes);
+                        S.b_h2d_prefetch += bytes;
+                        ++S.pf_issued_h2d;
+                    }
                     slots.push_back(ds);
-                    S.b_h2d_prefetch += bytes;
-                    ++S.pf_issued_h2d;
                     ++issued;
                     inflight += bytes;
                 } else {
@@ -2208,10 +2287,17 @@ struct ExpertStore::Impl {
                 }
             }
         }
+        submit_peer(peer_copies, pf);
         if (!dsts.empty()) {
             const cudaError_t e = core::copy_blobs(dsts.data(), srcs.data(), sizes.data(), dsts.size(), pf, core::dma_batch_mode());
             if (e != cudaSuccess) fatal(std::string("prefetch copy: ") + cudaGetErrorString(e));
-            for (int s : slots) cudaEventRecord(dyn[static_cast<size_t>(s)].ev, pf);
+        }
+        // Publish the slot event even when the entire batch was peer DMA.
+        if (!slots.empty()) {
+            for (int s : slots) {
+                if (cudaEventRecord(dyn[static_cast<size_t>(s)].ev, pf) != cudaSuccess)
+                    fatal("prefetch slot event");
+            }
             {
                 std::lock_guard<std::mutex> lk(mu);
                 for (int s : slots) { dyn[static_cast<size_t>(s)].ev_valid = true; dyn[static_cast<size_t>(s)].state = 2; }
@@ -2336,6 +2422,13 @@ std::string ExpertStore::report() const {
                   static_cast<unsigned long long>(s.pf_skipped_resident), static_cast<unsigned long long>(s.pf_no_slot), static_cast<unsigned long long>(s.pf_evicted_unused), static_cast<unsigned long long>(s.pf_promoted),
                   s.sync_s, s.plan_s, s.wait_ssd_s, s.wait_event_s, s.load_s);
     std::string out(b);
+    if (s.b_peer_demand || s.b_peer_prefetch) {
+        char cp[320];
+        std::snprintf(cp, sizeof cp, "\n  peer warm cache: %.1f MB/token prefetch, %.1f MB/token demand, %llu prefetch copies, %.1f%% direct staged demand misses",
+                      s.b_peer_prefetch / MB / tk, s.b_peer_demand / MB / tk,
+                      static_cast<unsigned long long>(s.pf_issued_peer), 100.0 * s.miss_stage_peer / u);
+        out += cp;
+    }
     static const char* kn[3] = {"k=2", "k=4", "k=1"};
     for (int ki = 0; ki < 3; ++ki) {
         if (!s.cov_n[ki] || !s.cov_true[ki]) continue;
