@@ -9505,7 +9505,8 @@ def refresh_untouched_config(cfg_path: Path, cfg: dict, a=None) -> bool:
             cmd += ["--data-dir", str(a.data_dir)]
         if getattr(a, "models_dir", None):
             cmd += ["--models-dir", str(a.models_dir)]
-    env = {**os.environ, acquisition.ENV: "1"}
+    from strata_control.childenv import quiet_crash_env
+    env = quiet_crash_env({**os.environ, acquisition.ENV: "1"})
     try:
         res = subprocess.run(cmd, cwd=str(cfg_path.parent), env=env, capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.SubprocessError):

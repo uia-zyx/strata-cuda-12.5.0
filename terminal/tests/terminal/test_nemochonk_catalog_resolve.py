@@ -24,8 +24,12 @@ class Resolve(unittest.TestCase):
             self.assertEqual(self.cat.resolve(b, None), ("nemochonk", b))
 
     def test_the_community_sizes_of_a_file_the_person_has(self):
+        # These overlapping names are documented shorthand for the new
+        # official GSQ-RCO builds; other local-only quantizations stay distinct.
+        official_short = {"IQ2_XXS": "GSQ-RCO-IQ2_XXS", "IQ2_XS": "GSQ-RCO-IQ2_XS",
+                          "IQ3_XXS": "GSQ-RCO-IQ3_XXS"}
         for s in F.COMMUNITY_SIZES:
-            self.assertEqual(self.cat.resolve(s.lower(), "nemochonk"), ("nemochonk", s))
+            self.assertEqual(self.cat.resolve(s.lower(), "nemochonk"), ("nemochonk", official_short.get(s, s)))
         self.assertEqual(self.cat.resolve("bf16-mxfp4", "nemochonk"), ("nemochonk", "BF16-MXFP4"))
 
     def test_an_unknown_size_is_still_an_error_with_the_offered_ones(self):
