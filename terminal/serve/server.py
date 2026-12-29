@@ -12024,6 +12024,29 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     split_joined_args(cfg)
     if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not nemochonk_kind.is_nemochonk(cfg) and not muse_kind.is_muse(cfg) and not dsv41_kind.is_dsv41(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
+    # These two serving controls are also per-model .env overrides. Only these values cross
+    # the server-process boundary; never apply unrestricted engine env to the server itself.
+    global ADMIT_SHORT_FIRST, ADMIT_MAX_WAIT_S
+    model_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+    try:
+        ADMIT_SHORT_FIRST = max(0, int(os.environ.get("STRATA_ADMIT_SHORT_FIRST") or 0))
+    except ValueError:
+        ADMIT_SHORT_FIRST = 0
+    ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
+    if "STRATA_ADMIT_SHORT_FIRST" in model_env:
+        try:
+            ADMIT_SHORT_FIRST = int(model_env["STRATA_ADMIT_SHORT_FIRST"])
+            if ADMIT_SHORT_FIRST < 0:
+                raise ValueError("negative threshold")
+        except (ValueError, TypeError):
+            ap.error("STRATA_ADMIT_SHORT_FIRST must be a nonnegative integer")
+    if "STRATA_ADMIT_MAX_WAIT_S" in model_env:
+        try:
+            ADMIT_MAX_WAIT_S = float(model_env["STRATA_ADMIT_MAX_WAIT_S"])
+        except (ValueError, TypeError):
+            ap.error("STRATA_ADMIT_MAX_WAIT_S must be finite and nonnegative")
+        if not math.isfinite(ADMIT_MAX_WAIT_S) or ADMIT_MAX_WAIT_S < 0:
+            ap.error("STRATA_ADMIT_MAX_WAIT_S must be finite and nonnegative")
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
     if a.owner_fd is not None:

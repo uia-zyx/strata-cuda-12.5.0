@@ -70,3 +70,24 @@ test('card names use the GPU numbering of the other screens, and the fit figures
   assert.equal(text.replace(/of the (\d+) GB available/, (_m, n) => `of the ${Math.max(0, Number(n) - gone)} GB available`), 'fits: needs 44 GB of the 232 GB available.');
   assert.equal('RX 9070 (card 0) + RAM'.replace(/\(card (\d+)\)/g, (_m, n) => `(GPU ${Number(n) + 1})`), 'RX 9070 (GPU 1) + RAM');
 });
+
+test('reload applies saved model env and slots without unloading another model', async () => {
+  const f=nativeFixture();
+  try {
+    await f.control.refresh(true);
+    const load=async args=>{const job=await finishJob(f.control,f.control.operation('load',args).id);assert.equal(job.state,'done',job.error);return job;};
+    await load({model:'iq2_xs',gpus:[0],multiple:true});
+    await load({model:'iq3_s',gpus:[1],multiple:true});
+    const [target,other]=f.control.state().instances;
+    const base=f.control.settings(target.model).values;
+    f.control.save(target.model,{base,values:{env:{...base.env,STRATA_CUDA_P2P:'1',CUDA_MODULE_LOADING:'LAZY'},parallel:2}});
+    await load({model:target.model,reloadInstanceId:target.id});
+    const all=f.control.state().instances;
+    assert.equal(all.length,2);
+    assert.equal(all.find(i=>i.id===target.id).parallel,2);
+    assert.equal(all.find(i=>i.id===other.id).port,other.port);
+    assert.equal(all.find(i=>i.id===other.id).loadedAt,other.loadedAt);
+    const cfg=JSON.parse(await readFile(f.directory+'/native-instances/'+target.id+'.json','utf8'));
+    assert.equal(cfg.env.STRATA_CUDA_P2P,'1');assert.equal(cfg.env.CUDA_MODULE_LOADING,'LAZY');
+  } finally {await f.cleanup();}
+});

@@ -23,6 +23,8 @@ export const NATIVE_FIELDS=[
  {id:'thinking',label:'Thinking by default',group:'Responses',type:'enum',choices:['off','on'],hint:'Ling-3.2-Air thinks only when a request asks for it (the Thinking menu of a chat does). On makes every request that says nothing think first: slower, better on hard questions.'},
  {id:'drafting',label:'Drafting',group:'Serving',type:'enum',choices:['auto','mtp','dflash2','off'],hint:draftingHint(1.2)},
  {id:'batchMtp',label:'MTP per request',group:'Serving',type:'boolean',hint:'Each concurrent request uses the draft layer. Left alone, Strata turns it on for one graphics card with 24 GB or more and several requests at once, and off otherwise; choose on or off here to decide yourself.'},
+ {id:'max_queue',label:'Maximum waiting requests',group:'Serving',type:'number',min:0,max:4096,hint:'Per-model server queue limit. Leave blank for the existing default.'},
+ {id:'queue_timeout',label:'Queue timeout (seconds)',group:'Serving',type:'number',min:0.1,max:600,hint:'Requires a maximum queue setting. Limits how long a request can wait.'},
  {id:'parallel',label:'Concurrent requests',group:'Serving',type:'number',min:1,max:8,hint:'More slots need more memory and can slow each response.'},
  {id:'engine_silence_s',label:'Engine stall timeout (seconds)',group:'Recovery',type:'number',min:10,max:3600},
  {id:'api_monitor',label:'Keep API request metadata',group:'Recovery',type:'boolean'},
@@ -38,8 +40,15 @@ export const NATIVE_FIELDS=[
  {id:'mcp_max_rounds',label:'Maximum tool rounds',group:'Tools',type:'number',min:1,max:100},
  {id:'mcp_max_result_chars',label:'Maximum tool result characters',group:'Tools',type:'number',min:100,max:1000000},
 ];
-/** Engine environment names the app shows and edits: STRATA_*. Any other name in a model's file is kept untouched and not shown. */
-export const ENV_FLAG=/^STRATA_[A-Z0-9_]+$/;
+/** Engine environment names the app shows and edits: STRATA_* plus a small CUDA performance allowlist. Other names stay untouched. */
+export const ENV_FLAG=/^(?:STRATA_[A-Z0-9_]+|CUDA_MODULE_LOADING|CUDA_DEVICE_MAX_CONNECTIONS|CUDA_CACHE_MAXSIZE)$/;
+const CUDA_VALUES={
+ CUDA_MODULE_LOADING:['LAZY','EAGER'],
+ CUDA_DEVICE_MAX_CONNECTIONS:['1','2','4','8','16','32'],
+ CUDA_CACHE_MAXSIZE:['268435456','536870912','1073741824','2147483648','4294967296'],
+};
+export const PERFORMANCE_ENV_KEYS=['STRATA_CUDA_P2P','STRATA_PREFILL_HELP','STRATA_PREFILL_HELP_P2P','STRATA_PREFILL_HELP_FRAC','STRATA_KVA','STRATA_SPLIT_OWN','STRATA_SPLIT_MTP_BATCH','STRATA_PREFILL_PIPE','STRATA_SPLIT_RING','STRATA_SPLIT_CHUNK16K','STRATA_SPLIT_OVERLAP','STRATA_STAGE_TRIM','STRATA_ADMIT_SHORT_FIRST','STRATA_ADMIT_MAX_WAIT_S',...Object.keys(CUDA_VALUES)];
+export function inheritedPerformanceEnv(env=process.env){return Object.fromEntries(PERFORMANCE_ENV_KEYS.filter(k=>typeof env[k]==='string').map(k=>[k,env[k]]));}
 /**
  * The speed features of 0.2.7 that have a switch in Expert settings. A switch has a default ('on' or 'off'); outside it, it writes exactly the
  * environment entries `env` into the model's settings file ("env"); back in its default it removes them, so a default launch carries none of them.
@@ -121,11 +130,11 @@ export function validateNativeSettings(values){
  for(const [key,value] of Object.entries(values)){
 
   if(key==='args'){if(!Array.isArray(value)||value.length>200||value.some(v=>typeof v!=='string'||v.length>4000||/[\n\r\0]/.test(v))||value.some(v=>['--host','--port','--api-key'].includes(v)))throw new Error('Engine arguments must be text values. Network access stays managed by Strata.');result.args=[...value];continue;}
-  if(key==='env'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Engine environment must be an object.');const env={};for(const [name,text] of Object.entries(value)){if(!ENV_FLAG.test(name)||typeof text!=='string'||text.length>4000||text.includes('\0'))throw new Error('Use STRATA_ environment flags with text values.');env[name]=text;}result.env=env;continue;}
+  if(key==='env'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Engine environment must be an object.');const env={};for(const [name,text] of Object.entries(value)){if(!ENV_FLAG.test(name)||typeof text!=='string'||text.length>4000||text.includes('\0'))throw new Error('Use STRATA_ or approved CUDA performance environment flags with text values.');if(name==='CUDA_MODULE_LOADING'&&!CUDA_VALUES[name].includes(text)||name==='CUDA_DEVICE_MAX_CONNECTIONS'&&(!/^\d+$/.test(text)||Number(text)<1||Number(text)>32)||name==='CUDA_CACHE_MAXSIZE'&&(!/^\d+$/.test(text)||Number(text)<0||Number(text)>4294967296))throw new Error(`Choose a supported value for ${name}.`);env[name]=text;}result.env=env;continue;}
   if(key==='sampling'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Sampling must be an object.');const limits={temperature:[0,10],top_p:[Number.MIN_VALUE,1],top_k:[1,64],min_p:[0,1],repetition_penalty:[Number.MIN_VALUE,10],presence_penalty:[0,10],frequency_penalty:[0,10],penalty_last_n:[0,1048576],seed:[1,2147483647]};for(const [name,n] of Object.entries(value)){if(name==='experimental_speed_projection'){if(typeof n!=='boolean')throw new Error('Speed projection must be on or off.');continue;}if(!limits[name]||!Number.isFinite(n)||(['top_k','seed','penalty_last_n'].includes(name)&&!Number.isInteger(n))||n<limits[name][0]||n>limits[name][1])throw new Error(`Choose a valid sampling ${name}.`);}result.sampling={...value};continue;}
   const field=NATIVE_FIELDS.find(f=>f.id===key);if(!field)throw new Error(`Unknown native setting: ${key}`);
   if(value===null||value===''){result[key]=null;continue;}
-  if(field.type==='number'&&(!Number.isFinite(value)||value<field.min||value>field.max||!Number.isInteger(value)))throw new Error(`${field.label}: choose a whole number from ${field.min} to ${field.max}.`);
+  if(field.type==='number'&&(!Number.isFinite(value)||value<field.min||value>field.max||(field.id!=='queue_timeout'&&!Number.isInteger(value))))throw new Error(`${field.label}: choose ${field.id==='queue_timeout'?'a number':'a whole number'} from ${field.min} to ${field.max}.`);
   if(field.type==='boolean'&&typeof value!=='boolean')throw new Error(`${field.label}: choose on or off.`);
   if(field.type==='string'&&(typeof value!=='string'||value.length>256))throw new Error(`${field.label}: enter at most 256 characters.`);
   if(field.type==='enum'&&!(key==='drafting'&&(value==='dfly2'||value==='dspark'))&&!(key==='q4_mtp'&&value==='dflash2')&&!field.choices.includes(value))throw new Error(`${field.label}: choose a supported option.`);

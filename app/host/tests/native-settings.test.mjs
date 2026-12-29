@@ -21,3 +21,16 @@ test('chat accepts bounded attached images and rejects remote or oversized image
  const photo={name:'photo.png',url:'data:image/png;base64,aGVsbG8='};assert.deepEqual(validateChatImages([photo]),[photo]);
  assert.throws(()=>validateChatImages([{url:'https://private.test/image.png'}]));assert.throws(()=>validateChatImages(Array(5).fill(photo)));assert.throws(()=>validateChatImages([{url:'data:image/png;base64,'+Buffer.alloc(6*1024*1024+1).toString('base64')}]));
 });
+
+test('approved CUDA controls round-trip without exposing unrelated environment',()=>{
+ const env={CUDA_MODULE_LOADING:'LAZY',CUDA_DEVICE_MAX_CONNECTIONS:'8',CUDA_CACHE_MAXSIZE:'1073741824',STRATA_CUDA_P2P:'1'};
+ assert.deepEqual(validateNativeSettings({env}).env,env);
+ assert.deepEqual(publicNativeEnv({...env,CUDA_VISIBLE_DEVICES:'0',PATH:'/hidden'}),env);
+ for(const invalid of [{CUDA_DEVICE_MAX_CONNECTIONS:'999'},{CUDA_MODULE_LOADING:'bad'},{CUDA_CACHE_MAXSIZE:'-1'},{CUDA_VISIBLE_DEVICES:'0'},{CUDA_CACHE_PATH:'/tmp'}])assert.throws(()=>validateNativeSettings({env:invalid}));
+ assert.deepEqual(restoreNativeEnv({}, {...env,CUDA_VISIBLE_DEVICES:'0'}),{CUDA_VISIBLE_DEVICES:'0'});
+});
+
+test('queue settings validate bounds (the server accepts a fractional timeout)',()=>{
+ assert.deepEqual(validateNativeSettings({max_queue:32,queue_timeout:0.5}),{max_queue:32,queue_timeout:0.5});
+ for(const input of [{max_queue:4097},{max_queue:1.5},{queue_timeout:0},{queue_timeout:601}])assert.throws(()=>validateNativeSettings(input));
+});
