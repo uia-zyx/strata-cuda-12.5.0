@@ -235,7 +235,12 @@ class Walk(unittest.TestCase):
                         raise
                     self.assertTrue(alive(app), f"resize {size} killed {step}")
                     self.assertTrue(text_of(app).strip(), f"blank at {size} on {step}")
-        self.drive(case, hw=HW_2X16)
+        # The hardware fixture describes two NVIDIA cards, not the CI host.
+        # Use the same supported backend override as an ordinary CUDA launch:
+        # catalog/table/summary/download-plan calls otherwise reprobe real
+        # Windows display adapters thousands of times during this walk.
+        with mock.patch.dict(os.environ, {"STRATA_ENGINE_BACKEND": "cuda"}):
+            self.drive(case, hw=HW_2X16)
 
     # ---- 6. The run: success, failure and retry, stop and cancel
     def test_run_paths(self):
