@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 import threading
+from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -455,9 +456,9 @@ class LaunchApp(App):
     def flow(self) -> list[str]:
         return flow_for(self.ctx)
 
-    def goto(self, step_id: str) -> None:
+    def goto(self, step_id: str) -> Awaitable[Any]:
         self.current = step_id
-        self.show(SCREENS[step_id]())
+        return self.show(SCREENS[step_id]())
 
     def _choose_settings(self, settings: S.LaunchSettings) -> None:
         guided = self.ctx.guided_extra
@@ -494,14 +495,16 @@ class LaunchApp(App):
         self._choose_settings(store.load(name))
         self.run_launch()
 
-    def show(self, screen) -> None:
+    def show(self, screen) -> Awaitable[Any]:
         """Put `screen` in front. The first screen of a run that skips the questions has nothing to replace (the app starts with only its
         empty base screen), so it is pushed; every later one replaces the one on top. (switch_screen on the base screen raised
         IndexError: pop from empty list, tester report T02.)"""
+        # Textual schedules the transition for ordinary event handlers. A direct
+        # async caller may await the same mount/replacement completion before
+        # interacting with the next screen.
         if len(self.screen_stack) <= 1:
-            self.push_screen(screen)
-        else:
-            self.switch_screen(screen)
+            return self.push_screen(screen)
+        return self.switch_screen(screen)
 
     def run_launch(self, confirmed: bool = False) -> None:
         s = self.ctx.settings

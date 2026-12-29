@@ -216,11 +216,23 @@ class Walk(unittest.TestCase):
         async def case(app, pilot, ctx):
             await self.to_model(app, pilot, "qwen")
             for step in app.flow():
-                app.goto(step)
-                await settle(pilot, 3)
-                for size in ((60, 20), (200, 60), (80, 24), (40, 12), (120, 30)):
-                    await pilot.resize_terminal(*size)
+                # Direct navigation (unlike a dispatched user key) can race the
+                # mount/replace operation. Wait for Textual's own completion
+                # before its Pilot captures the new screen's widget callbacks.
+                try:
+                    await asyncio.wait_for(app.goto(step), timeout=30.0)
                     await settle(pilot, 3)
+                except Exception as exc:
+                    exc.add_note(f"While opening launch screen {step!r}")
+                    raise
+                self.assertEqual(app.current, step)
+                for size in ((60, 20), (200, 60), (80, 24), (40, 12), (120, 30)):
+                    try:
+                        await pilot.resize_terminal(*size)
+                        await settle(pilot, 3)
+                    except Exception as exc:
+                        exc.add_note(f"While resizing launch screen {step!r} to {size!r}")
+                        raise
                     self.assertTrue(alive(app), f"resize {size} killed {step}")
                     self.assertTrue(text_of(app).strip(), f"blank at {size} on {step}")
         self.drive(case, hw=HW_2X16)
